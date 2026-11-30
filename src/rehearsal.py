@@ -87,15 +87,21 @@ def weightless():
             self.device = torch.device('cpu')              # token ids on the CPU, not 'meta'
         _patch(stack, hf_models.HFBridge, '__init__', bridge_init)
 
-        def reason(self, input_ids, budget):
+        def reason(self, input_ids, budget, *args, **kwargs):
             close_id, after_close, eot = self.think_tokens  # the template's markers, as in a job
             return torch.cat([input_ids, eot.to(input_ids.device)])
 
-        def score(self, ids, task_toks, equiv=None):
+        def score(self, ids, task_toks, equiv=None, keep=None, *args, **kwargs):
+            # as ChatLM.score: (lp, top_ids, top_lp), plus the hidden states at `keep` if asked
             T, n = len(ids), len(task_toks)
             _LENGTHS.append(T)
-            return (np.full((T, n), -np.log(n), np.float32),
-                    np.full((T, 2), int(task_toks[-1]), np.int64), np.zeros((T, 2), np.float32))
+            out = (np.full((T, n), -np.log(n), np.float32),
+                   np.full((T, 2), int(task_toks[-1]), np.int64), np.zeros((T, 2), np.float32))
+            if keep is None:
+                return out
+            cfg = getattr(getattr(self, 'hf_model', None), 'config', None)
+            cfg = cfg.get_text_config() if hasattr(cfg, 'get_text_config') else cfg
+            return out + (torch.zeros((len(keep), getattr(cfg, 'hidden_size', 1))),)
         _patch(stack, ChatLM, 'reason', reason)
         _patch(stack, ChatLM, 'score', score)
 
