@@ -116,6 +116,7 @@ CODE_PATHS = ('src', 'jobs', 'pyproject.toml', 'uv.lock')
 import sys
 import time
 import json
+import collections
 import hashlib
 import re
 import shlex
@@ -814,7 +815,8 @@ def send_to_server(task_args, mod_args, run_remote=True, verbose=False,
                    name=None, max_parallel=None, template=None, remote=None, check_commit=True,
                    ensure_weights=True, ensure_prerequisites=True, ensure_data=True,
                    per_job=1, exclude=None,
-                   dry_run=False, attach=(), cluster=None, sbatch=None):
+                   dry_run=False, attach=(), cluster=None, sbatch=None, where=None,
+                   validate=True, rehearse=None):
     """
     Submit every task x model combination as one Slurm job array.
 
@@ -829,6 +831,21 @@ def send_to_server(task_args, mod_args, run_remote=True, verbose=False,
 
     cluster: which cluster in clusters.toml to run on: by default the one this is running on,
         else the file's default. Its section gives the #SBATCH options, storage and so on.
+    validate: before anything is written or submitted (and in dry runs), construct every task
+        and model the sweep uses, so argument mistakes caught at construction (a misspelled
+        option, an inconsistent setting) stop it here instead of failing every job. True for
+        both; 'models' for models only (tasks can be slow to construct, e.g. building graphs);
+        False to skip.
+    rehearse: also run up to this many of the sweep's combinations here without the model's
+        weights (see rehearsal.py), chosen to cover every value of every setting the sweep varies,
+        on their first 2 samples: loading code, tokenizer, chat template, pools, prompts and
+        geometry run for real, so mistakes there show up before anything is queued. True for 20.
+    where: which task x model combinations to run, for settings that only make sense together:
+        a function where(task, model) -> bool, given each combination's arguments as dicts (with
+        the classes' defaults filled in, so every field is there). E.g. a geometry only for
+        tasks with more than one block:
+            where=lambda t, m: m['geometry'] is None or len(t['num_trials']) > 1
+        The combinations kept go to the sweep's combos.json.
     sbatch: #SBATCH options for this sweep's jobs over the cluster's, e.g. {'time': '1-12:00:00'}
         for longer runs (None as a value drops one of the cluster's options).
     remote: None submits with sbatch here when here is that cluster, else over ssh to its
@@ -871,20 +888,41 @@ def send_to_server(task_args, mod_args, run_remote=True, verbose=False,
         return _send(task_args, mod_args, run_remote, verbose, name,
                      max_parallel or cl.max_parallel, template,
                      run_remote and _is_remote(remote, cl), check_commit, ensure_weights,
-                     ensure_prerequisites, per_job, exclude, dry_run, attach, sbatch, ensure_data)
+                     ensure_prerequisites, per_job, exclude, dry_run, attach, sbatch, ensure_data,
+                     where, validate, rehearse)
 
 
 def _send(task_args, mod_args, run_remote, verbose, name, max_parallel, template, remote,
           check_commit, ensure_weights, ensure_prerequisites, per_job, exclude, dry_run, attach,
-          sbatch=None, ensure_data=True):
+          sbatch=None, ensure_data=True, where=None, validate=True, rehearse=None):
     """send_to_server, for the cluster _on() made current."""
     cl = _cl()
     tasks = parse_params(task_args, forbidden_keys=['task'])
     models = parse_params(mod_args, forbidden_keys=['model'])
     for args in tasks + models:         # a value with no stable save name: fail here, not in
         canon(args)                     # every job when it saves
-    n_task, n_tot = len(tasks), len(tasks) * len(models)
+    n_task, n_all = len(tasks), len(tasks) * len(models)
+    pairs = _filter_combinations(task_args, tasks, mod_args, models, where)
+    n_tot = n_all if pairs is None else len(pairs)
+    kept = (f'{n_tot} of {n_all} combinations (where=)' if pairs is not None
+            else f'{n_task} tasks x {len(models)} models = {n_tot} combinations')
+    if pairs is not None:          # only the models and tasks some combination still uses
+        models_used = [models[i] for i in sorted({mi for _, mi in pairs})]
+        tasks_used = [tasks[i] for i in sorted({ti for ti, _ in pairs})]
+    else:
+        models_used, tasks_used = models, tasks
     n_jobs = -(-n_tot // per_job)
+    if validate:
+        problems = _validate(task_args, tasks_used if validate is True else [], mod_args, models_used)
+        if problems and not dry_run:
+            raise ValueError(f'{problems} setting(s) of the sweep fail when constructed (above): '
+                             'nothing was submitted')
+    if rehearse:
+        import rehearsal
+        bad = rehearsal.rehearse(task_args, tasks, mod_args, models, pairs,
+                                 n=20 if rehearse is True else int(rehearse))
+        if bad and not dry_run:
+            raise ValueError(f'{bad} rehearsed combination(s) failed (above): nothing was submitted')
     name = name or time.strftime('%Y%m%d-%H%M%S')
 
     if remote:
@@ -913,13 +951,13 @@ def _send(task_args, mod_args, run_remote, verbose, name, max_parallel, template
     if os.path.exists(local):
         raise FileExistsError(f'{local} already exists; pick another name')
     if dry_run:
-        names = _model_names(mod_args, models) if ensure_weights else []
+        names = _model_names(mod_args, models_used) if ensure_weights else []
         missing = _missing_weights(names, scratch, repo, remote) if names else {}
-        prereqs = _prerequisites(task_args, tasks, mod_args, models) if ensure_prerequisites else []
+        prereqs = _prerequisites(task_args, tasks_used, mod_args, models_used) if ensure_prerequisites else []
         needed = _missing_prerequisites(prereqs, repo, remote) if prereqs else {}
-        where = f'{cl.name} ({cl.host}):{sweep}' if remote else f'{cl.name}: {sweep}'
-        print(f'Dry run: {n_task} tasks x {len(models)} models = {n_tot} combinations, '
-              f'in {n_jobs} array tasks of up to {per_job}, {max_parallel} at once, into {where}')
+        where_to = f'{cl.name} ({cl.host}):{sweep}' if remote else f'{cl.name}: {sweep}'
+        print(f'Dry run: {kept}, '
+              f'in {n_jobs} array tasks of up to {per_job}, {max_parallel} at once, into {where_to}')
         how = 'in a CPU job' if cl.internet else f'now, on {cl.download_host}'
         for m, why in missing.items():
             print(f'  would download first ({how}): {m}  ({why})')
@@ -948,13 +986,15 @@ def _send(task_args, mod_args, run_remote, verbose, name, max_parallel, template
         shutil.copy(path_, os.path.join(local, os.path.basename(path_)))
     with open(os.path.join(local, 'sweep.json'), 'w') as f:
         json.dump({'n_task': n_task, 'n_tot': n_tot, 'per_job': per_job, 'cluster': cl.name}, f)
+    if pairs is not None:              # the worker and sweep_status follow these (task, model) pairs
+        with open(os.path.join(local, 'combos.json'), 'w') as f:
+            json.dump(pairs, f)
     _write_definition(local, task_args, mod_args,
                       dict(cluster=cl.name, per_job=per_job, max_parallel=max_parallel,
                            exclude=exclude, remote=remote, ensure_weights=ensure_weights,
-                           sbatch=sbatch))
+                           sbatch=sbatch, where=_describe(where), kept=kept))
     if verbose:
-        print(f'{n_task} tasks x {len(models)} models = {n_tot} combinations, '
-              f'in {n_jobs} jobs of up to {per_job}, in {sweep} on {cl.name}')
+        print(f'{kept}, in {n_jobs} jobs of up to {per_job}, in {sweep} on {cl.name}')
 
     prereqs = (_prerequisites(task_args, tasks, mod_args, models) if ensure_prerequisites else [])
     if not run_remote:
@@ -974,7 +1014,7 @@ def _send(task_args, mod_args, run_remote, verbose, name, max_parallel, template
     with open(os.path.join(local, 'job_script.sh'), 'w') as f:
         f.write(script)
 
-    names = _model_names(mod_args, models) if ensure_weights else []
+    names = _model_names(mod_args, models_used) if ensure_weights else []
     missing = _missing_weights(names, scratch, repo, remote) if names else {}
     if missing and not cl.internet:     # compute nodes can't download: do it now, outside Slurm
         _download_now(missing, scratch, repo, remote)
@@ -1078,6 +1118,76 @@ def _write_definition(folder, task_args, mod_args, options):
                 f"# code here: {commit}" + (' + uncommitted changes' if dirty else '') + '\n'
                 f'task_args = {fmt(task_args)}\n\nmod_args = {fmt(mod_args)}\n\n'
                 f'options = {options!r}\n')
+
+
+def _defaults(cls):
+    """{field: default} for a dataclass's fields that have one."""
+    from dataclasses import fields, MISSING
+    out = {}
+    for f in fields(cls):
+        if f.default is not MISSING:
+            out[f.name] = f.default
+        elif f.default_factory is not MISSING:
+            out[f.name] = f.default_factory()
+    return out
+
+
+def _validate(task_args, tasks, mod_args, models):
+    """Construct every model and task setting of a sweep, as its jobs would first thing, and report
+    the ones that raise, grouped by error. Returns how many failed."""
+    t0, failures = time.time(), collections.defaultdict(list)
+    for what, cls, settings in (('model', mod_args['model'], models), ('task', task_args['task'], tasks)):
+        for i, args in enumerate(settings):
+            try:
+                cls(**args)
+            except Exception as e:
+                failures[(what, f'{type(e).__name__}: {e}'.splitlines()[0][:200])].append(args)
+    took = time.time() - t0
+    checked = f'{len(models)} model and {len(tasks)} task settings' if tasks else f'{len(models)} model settings'
+    if not failures:
+        print(f'  constructed all {checked} without errors ({took:.1f}s)')
+        return 0
+    n = sum(len(v) for v in failures.values())
+    print(f'  {n} of the {len(models) + len(tasks)} settings ({checked}) fail when constructed ({took:.1f}s):')
+    for (what, err), bad in sorted(failures.items(), key=lambda x: -len(x[1])):
+        print(f'    {len(bad)} {what} setting(s): {err}')
+        varying = {k for k in bad[0] if len({_canon_str(b.get(k)) for b in bad}) > 1}
+        example = {k: v for k, v in bad[0].items() if k not in varying}
+        print(f'      e.g. {_short(example)}' + (f'  (varying: {", ".join(sorted(varying))})' if varying else ''))
+    return n
+
+
+def _canon_str(v):
+    return repr(sorted(v, key=repr)) if isinstance(v, (set, frozenset)) else repr(v)
+
+
+def _short(d, width=160):
+    text = ', '.join(f'{k}={v!r}' for k, v in d.items())
+    return text if len(text) <= width else text[:width] + ' ...'
+
+
+def _filter_combinations(task_args, tasks, mod_args, models, where):
+    """[[task index, model index], ...] of the combinations where(task, model) keeps, by model
+    so a job's chunk shares one; None without a where, or when it keeps them all."""
+    if where is None:
+        return None
+    tdef, mdef = _defaults(task_args['task']), _defaults(mod_args['model'])
+    pairs = [[ti, mi] for mi, m in enumerate(models) for ti, t in enumerate(tasks)
+             if where({**tdef, **t}, {**mdef, **m})]
+    if not pairs:
+        raise ValueError(f'where= keeps none of the {len(tasks) * len(models)} combinations')
+    return None if len(pairs) == len(tasks) * len(models) else pairs
+
+
+def _describe(fn):
+    """A function's source for definition.txt (its name if the source can't be read)."""
+    if fn is None:
+        return None
+    import inspect
+    try:
+        return inspect.getsource(fn).strip()
+    except (OSError, TypeError):
+        return getattr(fn, '__qualname__', repr(fn))
 
 
 def _model_names(mod_args, models):

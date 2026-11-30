@@ -40,7 +40,7 @@ def main(argv=None):
     sub = p.add_subparsers(dest='command', required=True)
 
     n = sub.add_parser('send', help='submit the sweep a spec file describes')
-    n.add_argument('spec', help='a Python file defining task_args and mod_args (and optionally send)')
+    n.add_argument('spec', help='a Python file defining task_args and mod_args (and optionally send, and where(task, model) to skip combinations)')
     n.add_argument('--name', help="the sweep's folder name (default: the spec's name and the time)")
     n.add_argument('--per-job', type=int, help='combinations each array task runs')
     n.add_argument('--max-parallel', type=int, help='array tasks at once')
@@ -53,6 +53,10 @@ def main(argv=None):
     n.add_argument('--no-check-commit', action='store_true', help="don't require the cluster's checkout to match")
     n.add_argument('--no-weights', action='store_true', help="don't check or download model weights")
     n.add_argument('--no-data', action='store_true', help="don't check or install the NLTK data")
+    n.add_argument('--rehearse', type=int, nargs='?', const=20, default=None, metavar='N',
+                   help='also run up to N combinations here without the weights (default N: 20)')
+    n.add_argument('--validate', choices=['all', 'models', 'none'], default=None,
+                   help='construct the tasks and models first, to catch argument mistakes (default: all)')
     n.add_argument('--no-prerequisites', action='store_true',
                    help="don't check or make the files the runs need (stored token categories)")
     n.add_argument('--quiet', action='store_true', help='print less')
@@ -100,7 +104,8 @@ def main(argv=None):
 
 
 SEND_OPTIONS = ('name', 'per_job', 'max_parallel', 'exclude', 'check_commit', 'ensure_weights',
-                'ensure_prerequisites', 'ensure_data', 'verbose', 'template', 'cluster', 'sbatch')
+                'ensure_prerequisites', 'ensure_data', 'verbose', 'template', 'cluster', 'sbatch', 'where',
+                'validate', 'rehearse')
 
 
 def sbatch_options(a):
@@ -131,7 +136,10 @@ def load_spec(path):
     unknown = set(send_) - set(SEND_OPTIONS)
     if unknown:
         raise ValueError(f'{path}: send has {sorted(unknown)}; it may set {list(SEND_OPTIONS)}')
-    return spec['task_args'], spec['mod_args'], dict(send_)
+    send_ = dict(send_)
+    if callable(spec.get('where')):   # def where(task, model): which combinations to run
+        send_.setdefault('where', spec['where'])
+    return spec['task_args'], spec['mod_args'], send_
 
 
 def send(a):
@@ -152,6 +160,10 @@ def send(a):
         opts['ensure_weights'] = False
     if a.no_data:
         opts['ensure_data'] = False
+    if a.validate:
+        opts['validate'] = {'all': True, 'models': 'models', 'none': False}[a.validate]
+    if a.rehearse:
+        opts['rehearse'] = a.rehearse
     if a.no_prerequisites:
         opts['ensure_prerequisites'] = False
     opts.setdefault('verbose', not a.quiet)
