@@ -43,6 +43,7 @@ import itertools
 import networkx as nx
 
 from icl_utils import xent, kl_rows, plot_icl, split_block, ylabel, spread, draw_traces, block_code
+from episodes import data_of
 
 
 # -- choosing runs ---------------------------------------------------------------------
@@ -304,7 +305,7 @@ def plot_runs(records, prm, rows=None, cols=None, where=None, n_trl=50, refs=(),
             name = title(rec) if title else _title(rows, cols, rv, cv)
             if M is not None:
                 name += f' [{int(M.sum())}/{M.size} blocks]'
-            plot_icl(ax, _masked_logp(m['logp_ctx'], M), m['data'], n_trl=n_trl,
+            plot_icl(ax, _masked_logp(m['logp_ctx'], M), data_of(m), n_trl=n_trl,
                      k_hide=a.get('k_hide'), title=name,
                      show_assistant=(a.get('mode') != 'raw'), refs=refs,
                      perplexity=perplexity, kl=kl, err=err, traces=traces,
@@ -326,7 +327,7 @@ def heldout(record, refs=(), perplexity=False, kl=False, renorm=True, keep=None)
     which the summaries skip.
     """
     m = record['metrics']
-    data, refs = m['data'], dict(refs)
+    data, refs = data_of(m), dict(refs)
     out = {k: [] for k in ['model', *refs]}
     for i, lpc in enumerate(m['logp_ctx']):
         Y, B, nblk = data['Y'][i], data['B'][i], len(data['blocks'][i])
@@ -649,7 +650,7 @@ def trace(record, refs=(), keep=None):
     by block and trial (it uses the user span for the completion's first token too).
     """
     m, a = record['metrics'], record['model_args']
-    data, refs = m['data'], dict(refs)
+    data, refs = data_of(m), dict(refs)
     k_show, k_hide = a.get('k_show'), a.get('k_hide')
     # the runs whose scores are stored, as (column suffix, log-probs, top ids, top log-probs)
     runs = [('', 'logp_ctx', 'top_ids', 'top_lp'), ('_iso', 'logp_iso', 'top_ids_iso', 'top_lp_iso'),
@@ -1014,7 +1015,7 @@ def fixed_answers(record):
     hit = _FIXED.get(id(m))
     if hit is not None and hit[0] is m:
         return hit[1].copy()
-    data, targs, task = m['data'], record['task_args'], _task_name(record)
+    data, targs, task = data_of(m), record['task_args'], _task_name(record)
     exhaustive = task == 'ExhaustiveRelationTask'
     if not (exhaustive or targs.get('holdout')):
         raise ValueError(f"fixed answers need a hold-out run ({task} with holdout=False)")
@@ -1073,7 +1074,7 @@ def block_mask(record, keep):
         M = np.asarray(keep(record), bool)
     else:
         raise ValueError(f"keep is None, 'fixed', 'fixed samples' or a function, not {keep!r}")
-    n, nb = len(record['metrics']['logp_ctx']), len(record['metrics']['data']['blocks'][0])
+    n, nb = len(record['metrics']['logp_ctx']), len(data_of(record['metrics'])['blocks'][0])
     if M.shape == (n,):
         M = np.repeat(M[:, None], nb, 1)
     if M.shape != (n, nb):
@@ -1105,7 +1106,7 @@ def _exhaustive_samples(record):
     if _task_name(record) != 'ExhaustiveRelationTask':
         raise ValueError(f"needs an ExhaustiveRelationTask run, not {_task_name(record)}")
     m = record['metrics']
-    data = m['data']
+    data = data_of(m)
     fixed = fixed_answers(record)[:, 0]                 # every block holds out the same edge
     nodes_r = [r for r, k in enumerate(data['kinds']) if k == 'node']
     show = record['task_args'].get('show')
@@ -1223,7 +1224,7 @@ def node_logprobs(record, over='task'):
     model's whole vocabulary (as renorm=False).
     """
     m = record['metrics']
-    data = m['data']
+    data = data_of(m)
     S = _exhaustive_samples(record)
     nb = len(data['blocks'][0])
     out = np.full((len(S), nb, len(S[0]['node_tokens'])), np.nan)

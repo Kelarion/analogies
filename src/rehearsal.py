@@ -186,6 +186,8 @@ def choose(tasks, models, pairs=None, n=20):
 
 def _first_samples(data, k):
     """The task's data with only its first k samples (the per-sample lists), for speed."""
+    if 'episodes' in data:
+        return dict(data, episodes=data['episodes'][:k] if k is not None else data['episodes'])
     n = len(data.get('blocks', []))
     if not n or k is None or k >= n:
         return data

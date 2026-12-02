@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 
 
 from vocabulary import TokenEquivalence, Vocabulary    # defined there; importable from here too
+from icl_probe import Layout
 
 
 def split_block(trials, k_show=None, k_hide=None):
@@ -162,7 +163,8 @@ class ChatLM:
         return on[len(os.path.commonprefix([on, off])):]
 
     def build_prompt(self, mode, blocks, task_toks, k_show=None, k_hide=None, system_prompt=None,
-                     think=True, effort_without_thinking=False, block_text=None, **template_kwargs):
+                     think=True, effort_without_thinking=False, block_text=None, block_delim=None,
+                     **template_kwargs):
         """
         mode:
           'raw'      one continuous token stream, no chat template (self.bos, if any, first)
@@ -181,6 +183,11 @@ class ChatLM:
         block_text:    text to put just before each block (one string per block, '' for none):
                        at the start of the block's user turn in 'dialogue', on a line of its
                        own in the stream otherwise.
+        block_delim:   in 'raw' and 'single', the text between one block's completion and the
+                       next block (e.g. '\n'), in place of the task's delimiter that ends every
+                       other trial; None for the delimiter (task symbol 0), as before. In
+                       'dialogue' the turn boundary separates blocks, so it doesn't apply.
+                       Being prompt text, it is in no span.
         effort_without_thinking: in non-thinking mode, add the template's reasoning-effort
                                  instruction to the system message as thinking mode would.
         """
@@ -194,6 +201,15 @@ class ChatLM:
         text_ids = lambda t: torch.as_tensor(self._ids(t), dtype=torch.long)
         block_text = block_text or [''] * len(blocks)
         assert len(block_text) == len(blocks), "block_text needs one entry per block"
+        if block_delim is None:
+            sep = to_ids(np.array([0]))
+        else:
+            sep = text_ids(block_delim)
+            clash = set(sep.tolist()) & set(np.asarray(task_toks[1:]).tolist())
+            if clash:
+                raise ValueError(f"block_delim {block_delim!r} contains task words "
+                                 f"{[self.tokenizer.decode([t]) for t in sorted(clash)]}")
+        own_line = block_delim is not None and block_delim.endswith('\n')    # it ends one
 
         # turns of (role, [(label, ids)]); unlabeled pieces are delimiters and prompt text
         turns = []
@@ -204,13 +220,16 @@ class ChatLM:
             user = [(('user', b), to_ids(ctx))]
             if block_text[b]:
                 text = block_text[b].strip()
-                lead = text + '\n' if mode == 'dialogue' else '\n' + text + '\n'
+                if mode == 'dialogue' or (b > 0 and own_line):
+                    lead = text + '\n'
+                else:
+                    lead = '\n' + text + '\n'
                 user.insert(0, (None, text_ids(lead)))
             turns.append(('user', user))
             if b < len(blocks) - 1:
                 asst = [(('assistant', b), to_ids(comp))]
                 if mode != 'dialogue':                      # in dialogue, the turn boundary replaces it
-                    asst.append((None, to_ids(np.array([0]))))
+                    asst.append((None, sep))
                 turns.append(('assistant', asst))
             else:
                 target = to_ids(comp)
@@ -438,7 +457,7 @@ class ChatLM:
         return bool(getattr(self.hf_model, '_supports_sdpa', False))
 
     @torch.no_grad()
-    def hidden_states(self, ids):
+    def hidden_states(self, ids, probe=None):
         """
         Final hidden states (T, d_model) for a 1-d sequence of ids, in memory linear in T.
 
@@ -447,8 +466,11 @@ class ChatLM:
         quadratic in T in one pass, so the sequence goes through in blocks of prefill_block
         positions instead, each attending to the earlier ones through the KV cache, and the
         intermediates are (block x T). check_blocked_scoring() compares the two ways.
+
+        probe: an icl_probe.Probe, attached to the transformers modules for this pass only.
         """
-        with (self.plain_hf() if self.bypass_bridge else nullcontext()):
+        with (self.plain_hf() if self.bypass_bridge else nullcontext()), \
+                (nullcontext() if probe is None else probe.attached(self, len(ids))):
             if self.sdpa_ok:
                 with self.attention('sdpa'), self._kernels():
                     out = self.hf_model.model(input_ids=ids[None], use_cache=False)
@@ -493,7 +515,7 @@ class ChatLM:
         return diff.max().item(), same_top
 
     @torch.no_grad()
-    def score(self, ids, task_toks, equiv=None, keep=None):
+    def score(self, ids, task_toks, equiv=None, keep=None, probe=None):
         """
         Task-token log-probs and top tokens at every position of a 1-d sequence of ids:
         lp (T, n_task), top_ids (T, 2), top_lp (T, 2), as task_logprobs_gpu and
@@ -503,10 +525,17 @@ class ChatLM:
         from, as a 4th value on the GPU: the final hidden states (len(keep), d_model), or
         when scoring through the bridge, the logits themselves. rep_logits turns them into
         logits; full_kl compares two sets of them over the whole vocabulary.
+
+        probe: an icl_probe.Probe to attach for the forward pass (see icl_probe). Its positions
+        come from probe.prepare(layout), which run_trial and answer call; scoring directly,
+        call it yourself or use where='all' or an array of positions.
         """
+        if probe is not None and not (self._scores_hidden and self.bypass_bridge):
+            raise ValueError("probes hook the transformers modules, so they need the chunked "
+                             "scoring path with bypass_bridge=True (and hf_model given)")
         if not self._scores_hidden:
             return self.score_bridge(ids, task_toks, equiv, keep)
-        h = self.hidden_states(ids)
+        h = self.hidden_states(ids, probe)
         rep = None if keep is None else h[torch.as_tensor(keep, device=h.device)].clone()
         lps, tids, tlps = [], [], []
         for hc in h.split(self.score_chunk):
@@ -561,9 +590,10 @@ class ChatLM:
     @torch.no_grad()
     def run_trial(self, mode, blocks, task_toks, k_show=None, k_hide=None, system_prompt=None,
                   think=True, thinking_budget=4000, equiv=None, block_text=None,
-                  return_hidden=False, **template_kwargs):
+                  block_delim=None, return_hidden=False, probe=None, **template_kwargs):
         """
-        Build the prompt, think if asked (not in 'raw' mode), and score it.
+        Build the prompt, think if asked (not in 'raw' mode), and score it. block_text and
+        block_delim: as in build_prompt.
 
         Returns logp_ctx, ans, input_ids, top:
           logp_ctx  {(role, block): (span length + 1, len(task_toks))} task-token log-probs
@@ -579,23 +609,30 @@ class ChatLM:
         rowed like logp_ctx, of what those rows' logits are made from (see score's keep), on
         the GPU, for run_isolated's full-vocabulary KL. valid marks the rows that something
         predicts; rows has one entry per valid row.
+        probe: an icl_probe.Probe attached while the trial is scored (prompt, reasoning and
+        target in one pass), with the trial's Layout; a Recorder's result is then at probe.last.
         """
         if not think and mode != 'raw':
             template_kwargs = {**template_kwargs, **self.no_think_kwargs}
         input_ids, spans, target = self.build_prompt(
             mode, blocks, task_toks, k_show, k_hide, system_prompt, think,
-            block_text=block_text, **template_kwargs)
+            block_text=block_text, block_delim=block_delim, **template_kwargs)
         input_ids, target = input_ids.to(self.device), target.to(self.device)
+        n_prompt = len(input_ids)
         input_ids = self.open_answer(input_ids, mode, think, thinking_budget)
 
         L = len(input_ids)
+        seq = torch.cat([input_ids, target])
+        if probe is not None:
+            probe.prepare(Layout(seq.cpu(), spans + [('assistant', len(blocks) - 1, L, len(seq))],
+                                 n_prompt, L))
         positions = {(r, b): np.arange(s - 1, e) for r, b, s, e in spans}     # as span_rows
         positions[('assistant', len(blocks) - 1)] = np.arange(L - 1, L + len(target))
         keep = None
         if return_hidden:
             keep = np.unique(np.concatenate(list(positions.values())))
             keep = keep[keep >= 0]
-        lp, top_ids, top_lp, *rep = self.score(torch.cat([input_ids, target]), task_toks, equiv, keep)
+        lp, top_ids, top_lp, *rep = self.score(seq, task_toks, equiv, keep, probe)
 
         def by_span(a, fill):
             out = {(r, b): span_rows(a, s, e, fill) for r, b, s, e in spans}
@@ -618,7 +655,7 @@ class ChatLM:
     @torch.no_grad()
     def answer(self, mode, blocks, task_toks, k_show=None, k_hide=None, system_prompt=None,
                think=True, thinking_budget=4000, equiv=None, block_text=None, reason=True,
-               **template_kwargs):
+               probe=None, block_delim=None, **template_kwargs):
         """
         The last block's completion scored as the conversation's answer, the way run_trial
         scores its final block, and nothing else. To score an earlier block b this way, pass
@@ -630,16 +667,23 @@ class ChatLM:
         reason: when thinking, after reasoning of the model's own (up to thinking_budget
         tokens); otherwise with the thought closed at once (an empty thought), so the two
         differ only by the reasoning. Not thinking, or in 'raw' mode, reason doesn't apply.
+        probe: as in run_trial. block_delim: as in build_prompt.
         """
         if not think and mode != 'raw':
             template_kwargs = {**template_kwargs, **self.no_think_kwargs}
-        ids, _, target = self.build_prompt(mode, blocks, task_toks, k_show, k_hide, system_prompt,
-                                           think, block_text=block_text, **template_kwargs)
+        ids, spans, target = self.build_prompt(mode, blocks, task_toks, k_show, k_hide,
+                                               system_prompt, think, block_text=block_text,
+                                               block_delim=block_delim, **template_kwargs)
+        n_prompt = len(ids)
         ids = self.open_answer(ids.to(self.device), mode, think,
                                thinking_budget if reason else None)
         target = target.to(self.device)
         L = len(ids)
-        lp, top_ids, top_lp = self.score(torch.cat([ids, target]), task_toks, equiv)
+        seq = torch.cat([ids, target])
+        if probe is not None:
+            probe.prepare(Layout(seq.cpu(), spans + [('assistant', len(blocks) - 1, L, len(seq))],
+                                 n_prompt, L))
+        lp, top_ids, top_lp = self.score(seq, task_toks, equiv, probe=probe)
         rows = slice(L - 1, L + len(target))
         gc.collect()
         torch.cuda.empty_cache()
@@ -647,7 +691,8 @@ class ChatLM:
 
     @torch.no_grad()
     def run_isolated(self, mode, blocks, task_toks, k_show=None, k_hide=None, system_prompt=None,
-                     think=True, equiv=None, block_text=None, ref=None, **template_kwargs):
+                     think=True, equiv=None, block_text=None, ref=None, block_delim=None,
+                     **template_kwargs):
         """
         Every block scored without the blocks before it, and without reasoning, for comparing
         with run_trial's scores. Forward passes only: no generation. Returns logp, top, kl:
@@ -670,11 +715,14 @@ class ChatLM:
         as in run_trial, and the thought is closed at once with the end of reasoning (an empty
         thought), so against run_trial the comparison measures the earlier blocks and the
         reasoning trace together; otherwise after answer_prefix, as in run_trial.
+        block_delim: as in build_prompt, so a non-final block's completion ends as it does in
+        context.
         """
         block_text = block_text or [''] * len(blocks)
         assert len(block_text) == len(blocks), "block_text needs one entry per block"
         prompt_kwargs = (dict(template_kwargs, **self.no_think_kwargs)
                          if not think and mode != 'raw' else template_kwargs)
+        prompt_kwargs = dict(prompt_kwargs, block_delim=block_delim)
         logp, top, kl = {}, {'ids': {}, 'lp': {}}, (None if ref is None else {})
 
         def take(seq, positions):

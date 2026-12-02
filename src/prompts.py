@@ -412,11 +412,11 @@ def preview(task, mode='dialogue', pool='nouns', k_hide=1):
     written as w1, w2, ... (the model would put words there). Needs no model."""
     from dataclasses import replace
     from icl_utils import split_block
-    data = replace(task, samps=1).sample()
-    splits = [split_block(trials, k_hide=k_hide) for trials in data['blocks'][0]]
-    finals = finals_of(splits, data['code'][0], lambda t: f'w{t}')
-    out = render(data['prompt']['spec'], data['prompt']['facts'], mode, pool, finals)
-    print(f"[spec] {data['prompt']['spec']!r}")
+    ep = replace(task, samps=1).sample()['episodes'][0]
+    splits = [split_block(trials, k_hide=k_hide) for trials in ep.symbols()]
+    finals = finals_of(splits, ep.code, lambda t: f'w{t}')
+    out = render(ep.prompt['spec'], ep.prompt['facts'], mode, pool, finals)
+    print(f"[spec] {ep.prompt['spec']!r}")
     print(f"[system] {out['system']}")
     for b, text in enumerate(out['blocks']):
         if text:

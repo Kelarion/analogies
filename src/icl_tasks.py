@@ -6,6 +6,7 @@ import super_experiments as sxp
 import grammars as gram
 import automata as auto
 import prompts
+from episodes import Episode, save_form, data_from_saved
 
 
 @dataclass(kw_only=True)
@@ -48,9 +49,15 @@ class GrammarTask(sxp.Task):
     a shared action means the same action everywhere. Reassignment stays within a kind: an
     action's symbol only ever stands for another action. A grammar that isn't an automaton
     has one kind, 'token', so for it only True and False mean anything.
-    The task's mapping from grammar tokens to symbols, block by block, is returned as
-    data['code'] (code[b, r]: grammar token r's symbol in block b), and each grammar token's
-    kind as data['kinds']. The model only maps symbols to its own tokens.
+    The task's mapping from grammar tokens to symbols, block by block, is each episode's
+    code (code[b, r]: grammar token r's symbol in block b), and each grammar token's kind its
+    kinds. The model only maps symbols to its own tokens.
+
+    sample() returns {'episodes': [Episode, ...]}, one per sample (see episodes.py): each
+    holds its blocks in grammar tokens, its code, the distribution each token was drawn
+    from, what the task drew for each block besides its trials (an automaton's hold-out),
+    and its own grammar. sample_data() gives the dict sample() returned before episodes
+    (X, Y, B, blocks, ...), which is also what analyses read back from a saved run.
 
     control: a control without the shared structure. The blocks are drawn as usual, then
     each block's tokens, other than the delimiters, are put in a random order of their own
@@ -66,10 +73,10 @@ class GrammarTask(sxp.Task):
 
     The grammar is either given (grammar=..., or a Build of one), or left out and made by
     make_grammar() from the task's own fields, as the subclasses at the end of this file do.
-    Either way it is made when the task is, i.e. inside the job. A subclass can replace it
-    between samples (see _new_sample): an AutomatonTask that makes its own grammar makes a
-    fresh one for every sample. Fields are keyword-only, so subclasses can add required
-    ones."""
+    Either way it is made when the task is, i.e. inside the job. A subclass can give each
+    sample a grammar of its own (see _grammar_for): an AutomatonTask that makes its own
+    grammar makes a fresh one for every sample, kept in that sample's episode, while the
+    task's stays sample 0's. Fields are keyword-only, so subclasses can add required ones."""
 
     grammar: gram.Sequential = None
     num_trials: list
@@ -121,18 +128,22 @@ class GrammarTask(sxp.Task):
 
     # -- which tokens are shared ------------------------------------------------
 
-    def _kind_names(self):
-        """The grammar's kinds, in order: an automaton's KINDS, else the one kind 'token'."""
-        kinds = getattr(self.grammar, 'KINDS', None)
-        return tuple(kinds) if kinds and hasattr(self.grammar, '_token_of') else ('token',)
+    def _kind_names(self, g=None):
+        """The grammar's kinds, in order: an automaton's KINDS, else the one kind 'token'.
+        g: the grammar (the task's, by default)."""
+        g = self.grammar if g is None else g
+        kinds = getattr(g, 'KINDS', None)
+        return tuple(kinds) if kinds and hasattr(g, '_token_of') else ('token',)
 
-    def _kinds(self):
-        """Each grammar token's kind (None for the delimiter, 0)."""
-        nt = len(self.grammar.vocab)
-        if self._kind_names() == ('token',):
+    def _kinds(self, g=None):
+        """Each grammar token's kind (None for the delimiter, 0). g: the grammar (the
+        task's, by default)."""
+        g = self.grammar if g is None else g
+        nt = len(g.vocab)
+        if self._kind_names(g) == ('token',):
             return [None] + ['token'] * (nt - 1)
         out = [None] * nt
-        for kind, table in self.grammar._token_of.items():
+        for kind, table in g._token_of.items():
             for t in table.values():
                 out[t] = kind
         return out
@@ -197,43 +208,57 @@ class GrammarTask(sxp.Task):
 
     # -- what a block is ----------------------------------------------------
 
-    def _new_sample(self, rng, s):
-        """Called before the first block of sample s. A subclass can replace the grammar
-        here, with _set_grammar."""
+    def _grammar_for(self, rng, s):
+        """The grammar sample s is drawn from: the task's own here. A subclass can give
+        each sample its own (see AutomatonTask), through _check_grammar. The task's
+        grammar stays as it was made: sample s's lives in its episode."""
+        return self.grammar
 
-    def _set_grammar(self, g):
-        """Use grammar g from now on, e.g. a fresh one for the next sample. Its tokens must
-        match the current grammar's, kind for kind, since the prompt, the symbols and the
-        data's V are set up once for every sample."""
-        before, prev = self._kinds(), self.grammar
-        self.grammar = g
-        if self._kinds() != before:
-            self.grammar = prev
+    def _check_grammar(self, g):
+        """g, if its tokens match the task's grammar's, kind for kind, as they must, since
+        the prompt, the symbols and V are set up once for every sample."""
+        if self._kinds(g) != self._kinds():
             raise ValueError(f"the new grammar has {len(g.vocab)} tokens, the old one "
-                             f"{len(prev.vocab)}, or other kinds of token: the samples need "
-                             "the same ones (e.g. every action must have some edge)")
+                             f"{len(self.grammar.vocab)}, or other kinds of token: the samples "
+                             "need the same ones (e.g. every action must have some edge)")
+        return g
+
+    def _describe(self, g):
+        """What a run saves to describe grammar g (see episodes.save_form): nothing here."""
+        return None
+
+    def _grammar_info(self, g):
+        """What else the task records about grammar g, for the saved form: nothing here."""
+        return None
+
+    def _context(self, ctx):
+        """What an episode keeps of a block's context (from _new_block): {'holdout': unit,
+        'forbid': units}, or None. The plain GrammarTask has none."""
+        return None
 
     def _block_sizes(self):
         if any(n is None for n in self.num_trials):
             raise ValueError("num_trials=None lists transitions: use AutomatonTask")
         return np.asarray(self.num_trials, int)
 
-    def _new_block(self, rng, b):
-        """Called before the first trial of block b; returns its context."""
+    def _new_block(self, rng, b, g, state):
+        """Called before the first trial of block b, drawn from grammar g; returns its
+        context. state: a dict of the sample's own, for what spans its blocks."""
         return None
 
     def _block_len(self, b, ctx):
         """Number of trials in block b, given its context (from _new_block)."""
         return self.num_trials[b]
 
-    def _trial(self, rng, b, ctx, last):
-        """One trial of block b, as (tokens, probs); last marks its final trial."""
-        return self._draw(rng)
+    def _trial(self, rng, b, ctx, last, g):
+        """One trial of block b from grammar g, as (tokens, probs); last marks its final
+        trial."""
+        return self._draw(rng, g)
 
-    def _draw(self, rng, tries=10_000, **kw):
-        """A sentence with min_tok <= length <= max_tok, by rejection."""
+    def _draw(self, rng, g, tries=10_000, **kw):
+        """A sentence of g with min_tok <= length <= max_tok, by rejection."""
         for _ in range(tries):
-            toks, probs = self.grammar.generate(rng=rng, **kw)
+            toks, probs = g.generate(rng=rng, **kw)
             if self.min_tok <= len(toks) <= self.max_tok:
                 return toks, probs
         raise RuntimeError(f"no sentence of length {self.min_tok}..{self.max_tok} "
@@ -242,7 +267,18 @@ class GrammarTask(sxp.Task):
     # -- sampling -------------------------------------------------------------
 
     def sample(self):
+        """{'episodes': one Episode per sample} (see episodes.py), what ICLModel.fit takes."""
+        return {'episodes': self.episodes()}
 
+    def sample_data(self):
+        """The samples as the dict sample() returned before episodes: X, Y, B, blocks, V,
+        code, kinds, prompt (and automaton, holdout, for the tasks that have them)."""
+        return data_from_saved(save_form(self.episodes()))
+
+    def episodes(self):
+        """One Episode per sample. Each sample's draws have their own random streams (its
+        grammar and code from one, each block from another), so they don't depend on the
+        other samples, and every call gives the same episodes."""
         facts, spec = self.prompt_facts(), self.prompt_spec
         prompts.check(spec, facts)
         
@@ -253,26 +289,25 @@ class GrammarTask(sxp.Task):
             return np.random.default_rng(np.random.SeedSequence(root.entropy, spawn_key=(s, k)))
 
 
-        seqs = []
-        codes = []
-        Ys = []
-        blks = []
-        which_block = []
-        self._used = []                                    # the grammar of each sample
+        prompt = {'spec': spec, 'facts': facts}
+        self._listings = {}                                # listings of this call's grammars
+        eps = []
         for s in range(self.samps):
-            self._new_sample(stream(s,0), s)
-            self._used.append(self.grammar)
+            g = self._grammar_for(stream(s, 0), s)
+            state = {}                                     # the sample's own, across blocks
 
             seq = []
             pr = []
             trial_len = []
             block = []                                     # block of each trial
+            contexts = []
             for b in range(nblk):
                 rng = stream(s, b + 1)
-                ctx = self._new_block(rng, b)
+                ctx = self._new_block(rng, b, g, state)
+                contexts.append(self._context(ctx))
                 n = self._block_len(b, ctx)
                 for j in range(n):
-                    toks, probs = self._trial(rng, b, ctx, j == n - 1)
+                    toks, probs = self._trial(rng, b, ctx, j == n - 1, g)
                     trial_len.append(len(toks) + 1)
                     block.append(b)
                     seq += toks + [0]
@@ -285,30 +320,18 @@ class GrammarTask(sxp.Task):
 
             code, V = self._code(stream(s, 0), nblk)        # grammar token -> symbol, per block
 
-            rows = np.arange(len(X))[:, None]
-            Ynew = np.zeros((len(Y), V))
-            Ynew[rows, code[trl_blk]] = Y          # move each row's columns to its block
-            X = code[trl_blk, X]                   # 0 maps to 0, so delimiters survive
-            Y = Ynew
-
-            # split the encoded sequence into trials (each ending in the 0 delimiter),
-            # then group the trials by block
+            # split the sequence into trials (each ending in the 0 delimiter), then group
+            # the trials by block
             trials = np.split(X, np.where(X == 0)[0] + 1)[:-1]
-            blocks = [[t for t, b in zip(trials, block) if b == k] for k in range(nblk)]
-
-            seqs.append(X)
-            codes.append(code)
-            Ys.append(Y)
-            blks.append(blocks)
-            which_block.append(trl_blk)
+            blocks = tuple(tuple(t for t, b in zip(trials, block) if b == k) for k in range(nblk))
+            eps.append(Episode(task=self, grammar=g, index=s, blocks=blocks, code=code,
+                               probs=Y, contexts=tuple(contexts), prompt=prompt,
+                               control=self.control))
 
         if facts['trial_len'] is not None:                 # the prompt may say so
-            lens = {len(t) - 1 for b in blks for blk in b for t in blk}
+            lens = {len(t) - 1 for ep in eps for blk in ep.blocks for t in blk}
             assert lens == {facts['trial_len']}, f"trial lengths {lens}, expected {facts['trial_len']}"
-
-        return {'X': seqs, 'Y': Ys, 'B': which_block, 'blocks': blks, 'V': V,
-                'code': codes, 'kinds': self._kinds(),
-                'prompt': {'spec': spec, 'facts': facts}}
+        return eps
 
     @staticmethod
     def _shuffle_blocks(X, blk, nt, rng):
@@ -406,27 +429,21 @@ class AutomatonTask(GrammarTask):
         g._set_show(s)
         return g
 
-    def _new_sample(self, rng, s):
+    def _grammar_for(self, rng, s):
         """A fresh automaton for each sample, make_grammar(s), when the task makes its own
-        (sample 0's is made with the task). For a random graph (RelationTask) every sample
-        has its own; a fixed one (CycleTask, GridTask) just comes out the same again. A
-        given grammar is kept for every sample."""
-        if s > 0 and self.args['grammar'] is None:
-            self._set_grammar(self._adapt(self.make_grammar(s)))
+        (sample 0's is the one made with the task). For a random graph (RelationTask) every
+        sample has its own; a fixed one (CycleTask, GridTask) just comes out the same again.
+        A given grammar is kept for every sample."""
+        if s == 0 or self.args['grammar'] is not None:
+            return self.grammar
+        return self._check_grammar(self._adapt(self.make_grammar(s)))
 
-    def sample(self):
-        """GrammarTask.sample, plus the automaton of each sample as data['automaton'][i]
-        (see Automaton.describe), which the model saves with the rest of the data."""
-        data = super().sample()
-        desc = {}
-        for g in self._used:
-            if id(g) not in desc:
-                desc[id(g)] = g.describe()
-        return dict(data, automaton=[desc[id(g)] for g in self._used])
+    def _describe(self, g):
+        """The automaton as plain data (Automaton.describe), saved once per distinct one."""
+        return g.describe()
 
-    def _set_grammar(self, g):
-        super()._set_grammar(g)
-        self._listings = {}                                  # listings were the old grammar's
+    def _context(self, ctx):
+        return {'holdout': ctx['holdout'], 'forbid': ctx['forbid']}
 
     def _block_sizes(self):
         g = self.grammar
@@ -434,32 +451,37 @@ class AutomatonTask(GrammarTask):
             raise TypeError(f"AutomatonTask needs an automaton, not {type(g).__name__}")
         if self.symmetric and not self.holdout:
             raise ValueError("symmetric=True needs holdout=True")
-        self._listings = {}                                  # forbidden units -> transitions()
-        return np.array([len(self._listing(())) if n is None else n for n in self.num_trials])
+        self._listings = {}
+        return np.array([len(self._listing((), g)) if n is None else n for n in self.num_trials])
 
-    def _listing(self, forbid):
-        """transitions() of the automaton with `forbid` held out, cached."""
+    def _listing(self, forbid, g):
+        """transitions() of automaton g with `forbid` held out, cached. The cache keeps each
+        grammar it has listings of, so an id can't be reused while it is there."""
+        if not hasattr(self, '_listings'):
+            self._listings = {}
+        _, cache = self._listings.setdefault(id(g), (g, {}))
         key = frozenset(forbid)
-        if key not in self._listings:
-            g = self.grammar.without(key) if key else self.grammar
-            self._listings[key] = g.transitions()
-        return self._listings[key]
+        if key not in cache:
+            cache[key] = (g.without(key) if key else g).transitions()
+        return cache[key]
 
-    def _test_trial(self, rng, h, forbid):
+    def _test_trial(self, rng, h, forbid, g):
         """One of the transitions of unit h, chosen uniformly, with its probs
         from the full listing: those listed once the rest of `forbid` is held
         out but not once h is too."""
-        kept = {tuple(t) for t, _ in self._listing(forbid)}
-        own = [tuple(t) for t, _ in self._listing(set(forbid) - {h}) if tuple(t) not in kept]
+        kept = {tuple(t) for t, _ in self._listing(forbid, g)}
+        own = [tuple(t) for t, _ in self._listing(set(forbid) - {h}, g) if tuple(t) not in kept]
         if not own:
             raise ValueError(f"the transitions of {h!r} look like others under show, "
                              "so they can't be held out of a listing")
-        full = {tuple(t): p for t, p in self._listing(())}
+        full = {tuple(t): p for t, p in self._listing((), g)}
         t = own[rng.integers(len(own))]
         return list(t), full[t]
 
-    def _new_block(self, rng, b):
-        g = self.grammar
+    def _new_block(self, rng, b, g, state):
+        """The block's context: {'holdout': the unit held out (None without holdout),
+        'forbid': the units its trials avoid, 'listing': the trials of a listed block, in
+        order (None for a sampled one)}."""
         h, forbid = None, set()
         if self.holdout:                                     # what to withhold
             for _ in range(self.max_redraws):
@@ -473,30 +495,30 @@ class AutomatonTask(GrammarTask):
             else:
                 raise ValueError(f"no hold-out in {self.max_redraws} draws could be "
                                  "ended on by a walk that avoids it")
+        listing = None
         if self.num_trials[b] is None:                       # a shuffled listing
-            trans = self._listing(forbid)
-            trials = [trans[k] for k in rng.permutation(len(trans))]
+            trans = self._listing(forbid, g)
+            listing = [trans[k] for k in rng.permutation(len(trans))]
             if h is not None:
-                trials.append(self._test_trial(rng, h, forbid))
-            return trials
-        return (h, forbid) if self.holdout else None
+                listing.append(self._test_trial(rng, h, forbid, g))
+        return {'holdout': h, 'forbid': forbid, 'listing': listing}
 
     def _block_len(self, b, ctx):
-        return len(ctx) if self.num_trials[b] is None else self.num_trials[b]
+        return len(ctx['listing']) if self.num_trials[b] is None else self.num_trials[b]
 
-    def _trial(self, rng, b, ctx, last):
+    def _trial(self, rng, b, ctx, last, g):
         if self.num_trials[b] is None:
-            return ctx.pop(0)
+            return ctx['listing'].pop(0)
         if self.holdout:
-            h, forbid = ctx
-            return self._draw(rng, forbid=forbid, end_with=h if last else None)
-        return self._draw(rng)
+            h, forbid = ctx['holdout'], ctx['forbid']
+            return self._draw(rng, g, forbid=forbid, end_with=h if last else None)
+        return self._draw(rng, g)
 
 
 # -- tasks that describe their grammar by fields -------------------------------------------
 # Each field is an ordinary task argument: it can be swept (a list), linked to other fields
 # (tuples, matched 1-1), and matched on its own when loading. The grammar is made inside the
-# job, afresh for each sample (see AutomatonTask._new_sample). For random graphs, graph_seed
+# job, afresh for each sample (see AutomatonTask._grammar_for). For random graphs, graph_seed
 # fixes which graphs: the same graph_seed gives the same graph for each sample in every job
 # (across prompt conditions, models and reruns), None fresh ones.
 
@@ -584,7 +606,7 @@ class ExhaustiveRelationTask(AutomatonTask):
     block holds out a random well-defined edge into its answer. With num_trials None a
     block lists every other transition once, then the test.
 
-    data['holdout'][i] records sample i's graph (index, n_graphs, count: its labelled
+    The saved data['holdout'][i] (see sample_data) records sample i's graph (index, n_graphs, count: its labelled
     graphs), its answers and hold-outs, and each block's held-out edge as (u, v, a), in
     the automaton's labels (data['automaton'][i] is the whole graph). show must show the
     actions when there are several relations: the hold-outs are judged with them.
@@ -612,7 +634,6 @@ class ExhaustiveRelationTask(AutomatonTask):
         if self.d > 1 and self.show is not None and 'action' not in self.show:
             raise ValueError("with several relations, show must include 'action': the "
                              "hold-outs are judged with the actions visible")
-        self._samples = []
         super().__post_init__()
 
     def _graph(self, index):
@@ -631,38 +652,28 @@ class ExhaustiveRelationTask(AutomatonTask):
         return auto.FSA(self._graph(index), backtrack=self.backtrack, length=self.length,
                         mean_length=self.mean_length)
 
-    def _new_sample(self, rng, s):
-        super()._new_sample(rng, s)
-        self._blocks = []                                    # this sample's hold-outs
-        self._samples.append(self._blocks)
-
-    def _new_block(self, rng, b):
-        g = self.grammar
+    def _new_block(self, rng, b, g, state):
         hs, answers = g.graph.graph['holdouts'], g.graph.graph['answers']
         if b == 0:                                           # this sample's order of answers
-            self._order = [answers[j] for j in rng.permutation(len(answers))]
-        v = self._order[b % len(self._order)]
+            state['order'] = [answers[j] for j in rng.permutation(len(answers))]
+        order = state['order']
+        v = order[b % len(order)]
         into = [h for h in hs if h.v == v]
         h = into[rng.integers(len(into))]
-        self._blocks.append(h)
         forbid = {h}
+        listing = None
         if self.num_trials[b] is None:                       # every other transition, then h
-            trans = self._listing(forbid)
-            trials = [trans[j] for j in rng.permutation(len(trans))]
-            trials.append(self._test_trial(rng, h, forbid))
-            return trials
-        if not g.can_end_with(h, forbid):
+            trans = self._listing(forbid, g)
+            listing = [trans[j] for j in rng.permutation(len(trans))]
+            listing.append(self._test_trial(rng, h, forbid, g))
+        elif not g.can_end_with(h, forbid):
             raise ValueError(f"no walk avoiding {h} can end with it (length={self.length})")
-        return h, forbid
+        return {'holdout': h, 'forbid': forbid, 'listing': listing}
 
-    def sample(self):
-        self._samples = []
-        data = super().sample()
-        info = []
-        for g, blocks in zip(self._used, self._samples):
-            a = g.graph.graph
-            info.append({'index': a['index'], 'n_graphs': a['n'], 'count': a['count'],
-                         'answers': a['answers'],
-                         'holdouts': [(h.u, h.v, h.action) for h in a['holdouts']],
-                         'edges': [(h.u, h.v, h.action) for h in blocks]})
-        return dict(data, holdout=info)
+    def _grammar_info(self, g):
+        """The graph's place among the task's graphs and its hold-outs, which a run saves
+        (with each block's held-out edge, from the episodes) as data['holdout']."""
+        a = g.graph.graph
+        return {'index': a['index'], 'n_graphs': a['n'], 'count': a['count'],
+                'answers': a['answers'],
+                'holdouts': [(h.u, h.v, h.action) for h in a['holdouts']]}
