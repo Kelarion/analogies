@@ -203,9 +203,11 @@ def rehearse(task_args, tasks, mod_args, models, pairs=None, n=20, samples=2):
     failures, weights_only, lengths = collections.defaultdict(list), collections.defaultdict(list), []
     budget = 0
     with weightless():
-        for ti, mi in chosen:
+        for i, (ti, mi) in enumerate(chosen):
             del _LENGTHS[:]
             t_args, m_args = tasks[ti], models[mi]
+            print(f"  [{i + 1}/{len(chosen)}] {m_args.get('model_name', '')} ...", end=' ', flush=True)
+            t1 = time.time()
             try:
                 task = task_args['task'](**t_args)
                 model = mod_args['model'](**m_args)
@@ -217,6 +219,9 @@ def rehearse(task_args, tasks, mod_args, models, pairs=None, n=20, samples=2):
             except Exception as e:
                 msg = f'{type(e).__name__}: {e}'.splitlines()[0][:200]
                 (weights_only if 'meta' in msg.lower() else failures)[msg].append((t_args, m_args))
+                print(f'failed ({time.time() - t1:.0f}s)', flush=True)
+            else:
+                print(f'{time.time() - t1:.0f}s', flush=True)
     took = time.time() - t0
 
     n_bad = sum(len(v) for v in failures.values())

@@ -232,4 +232,4 @@ class ICLModel(sxp.Model):
                              vocabulary.base_pool(self.tokens),
                              prompts.finals_of(splits, ep.code, word))
         system = {'role': 'system', 'content': out['system']} if out['system'] else None
-        return system, out['blocks']
+        return system, out['blocks'] 
