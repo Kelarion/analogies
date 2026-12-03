@@ -8,6 +8,7 @@ Choosing runs from a batch by their parameters, and plotting them on a grid.
     plot_runs(records, prm, rows='k', cols='hint', where={'explicitness': 3})
     plot_heldout(records, prm, hue='num_trials', rows='k', cols='hint',
                  where={'explicitness': 3})
+    plot_grid(records, prm, f, rows='k', cols='hint', hue='num_trials')   # f(ax, trace, color): your own plot
 
 Restricting to well-defined tests: keep='fixed' (plot_runs, plot_heldout, heldout,
 trace) leaves out each block whose test answer some symmetry of its training graph
@@ -352,91 +353,49 @@ def heldout(record, refs=(), perplexity=False, kl=False, renorm=True, keep=None)
 REF_MARKERS = ['o', 's', '^', 'D', 'v', 'P', 'X']
 
 
-def _as_curve(v):
-    """(x, Y), Y (samples, len(x)), from what a plot_grid function returns: a Series by
-    (sample, x) (as curve() makes), a DataFrame with a row per sample and a column per x,
-    a Series by x alone (one row, so no spread), or a tuple (x, Y)."""
-    if isinstance(v, tuple) and len(v) == 2:
-        x = np.asarray(v[0])
-        return x, np.asarray(v[1], float).reshape(-1, len(x))
-    if isinstance(v, pd.DataFrame):
-        return v.columns.to_numpy(), v.to_numpy(float)
-    if isinstance(v, pd.Series):
-        if v.index.nlevels == 2:
-            W = v.groupby(level=[0, 1]).mean().unstack(level=1)
-            return W.columns.to_numpy(), W.to_numpy(float)
-        return v.index.to_numpy(), v.to_numpy(float)[None]
-    raise TypeError("a plot function returns a Series by (sample, x), a DataFrame (a row "
-                    f"per sample, a column per x), or (x, Y); not a {type(v).__name__}")
-
-
-def _draw_grid(records, prm, curves_of, rows, cols, hue, where, err, traces, cmap, size,
-               sharey, xlabel, ylabel, note=None):
+def _facets(records, prm, draw, rows, cols, hue, where, cmap, size, sharey, xlabel, ylabel,
+            note=None, handles=()):
     """
-    The grid behind plot_heldout and plot_grid: one panel per (rows, cols) value, one
-    colour per hue value, each cell a single run (see _grid). curves_of(record) gives
-    {name: (x, Y)}: the first is the run's line (centre and error bars over samples by
-    `err`, each sample's line too with `traces`), the others (e.g. references) dashed
-    centres with hollow markers in the same colour. x that isn't numeric is plotted as
-    categories, in order. note(record): extra text for a panel's title when it has one
-    line. Returns the axes.
+    The grid behind plot_grid and plot_heldout: one panel per (rows, cols) value, one
+    colour per hue value, each a single run (see _grid). draw(ax, record, color) draws one
+    run into its panel; with hue, a panel's runs draw into it in turn. note(record): text
+    added to a panel's title when it has one run. The legend, in the first panel, lists
+    the hues, then `handles`, then each label the draws gave (once each). Returns the axes.
     """
     cells, levels = _grid(prm, where, (rows, cols, hue), records)
     hues = levels[2]
     colors = plt.get_cmap(cmap)(np.linspace(0, 0.9, len(hues))) if hue else ['k']
-    curves = {key: curves_of(records[r]) for key, r in cells.items()}
-    extras = list(dict.fromkeys(n for c in curves.values() for n in list(c)[1:]))
-    xs = [x for c in curves.values() for x, _ in c.values()]
-    numeric = all(np.issubdtype(np.asarray(x).dtype, np.number)
-                  and not np.issubdtype(np.asarray(x).dtype, np.bool_) for x in xs)
-    if numeric:
-        where_x = lambda x: np.asarray(x, float)
-        ticks = np.unique(np.concatenate([np.asarray(x, float) for x in xs])) if xs else []
-        integer = len(ticks) and len(ticks) <= 20 and np.all(ticks == np.round(ticks))
-    else:
-        cats = _order(v for x in xs for v in x.tolist())
-        pos = {v: p for p, v in enumerate(cats)}
-        where_x = lambda x: np.array([pos[v] for v in x.tolist()], float)
-
     fig, axs = _figure(levels, size, sharey)
-    style = dict(ls='--', lw=0.8, ms=5, mfc='none')
     for i, rv in enumerate(levels[0]):
         for j, cv in enumerate(levels[1]):
             ax = axs[i, j]
-            here = [(h, (rv, cv, hv)) for h, hv in enumerate(hues) if (rv, cv, hv) in curves]
+            here = [(h, cells[rv, cv, hv]) for h, hv in enumerate(hues) if (rv, cv, hv) in cells]
             if not here:
                 ax.set_visible(False)
                 continue
-            for h, key in here:
-                (x, Y), *rest = curves[key].values()
-                if traces:
-                    draw_traces(ax, where_x(x), Y, colors[h], traces)
-                mu, e = spread(Y, err)
-                ax.errorbar(where_x(x), mu, e, color=colors[h], marker='o', ms=6, lw=2, capsize=2)
-                for name, (x2, Y2) in list(curves[key].items())[1:]:
-                    k = extras.index(name)
-                    ax.plot(where_x(x2), spread(Y2, err)[0], color=colors[h], alpha=0.8,
-                            marker=REF_MARKERS[k % len(REF_MARKERS)], **style)
+            for h, r in here:
+                draw(ax, records[r], colors[h])
             title = _title(rows, cols, rv, cv)
             if note is not None and len(here) == 1:
-                extra = note(records[cells[here[0][1]]])
+                extra = note(records[here[0][1]])
                 title += f' {extra}' if extra else ''
             ax.set_title(title)
-            ax.set_xlabel(xlabel or '')
-            if j == 0 and ylabel:
+            if xlabel is not None:
+                ax.set_xlabel(xlabel)
+            if j == 0 and ylabel is not None:
                 ax.set_ylabel(ylabel)
-    for ax in axs.flat:
-        if not numeric:
-            ax.set_xticks(range(len(cats)), [_show(v) for v in cats])
-        elif integer:
-            ax.set_xticks(ticks)
-    # one legend for the whole grid, in the first panel: every hue, then every extra line
-    handles = [Line2D([], [], color=colors[h], marker='o', lw=2, label=_label(hue, hv))
-               for h, hv in enumerate(hues)] if hue else []
-    handles += [Line2D([], [], color='0.4', marker=REF_MARKERS[k % len(REF_MARKERS)],
-                       label=name, **style) for k, name in enumerate(extras)]
-    if handles:
-        next(ax for ax in axs.flat if ax.get_visible()).legend(handles=handles, fontsize='small')
+    shown = [ax for ax in axs.flat if ax.get_visible()]
+    legend = [Line2D([], [], color=colors[h], marker='o', lw=2, label=_label(hue, hv))
+              for h, hv in enumerate(hues)] if hue else []
+    legend += list(handles)
+    seen = {h.get_label() for h in legend}
+    for ax in shown:                                 # labels the draws gave, once each
+        for h, lab in zip(*ax.get_legend_handles_labels()):
+            if lab not in seen:
+                seen.add(lab)
+                legend.append(h)
+    if legend and shown:
+        shown[0].legend(handles=legend, fontsize='small')
     fig.tight_layout()
     return axs
 
@@ -453,13 +412,20 @@ def plot_heldout(records, prm, hue=None, rows=None, cols=None, where=None, refs=
     refs are drawn dashed with hollow markers in the colour of their line.
     keep: which blocks of which samples to score (see block_mask), e.g. 'fixed'; with
     one line per panel, the title says how many blocks were kept.
-    For anything else against block, or any other x, see plot_grid.
+    For anything else, on the same grid, see plot_grid.
     Returns the axes.
     """
-    def curves_of(rec):
+    style = dict(ls='--', lw=0.8, ms=5, mfc='none')
+    nmax = [0]
+
+    def draw(ax, rec, color):
         s = heldout(rec, refs, perplexity, kl, renorm, keep)
         x = np.arange(1, s['model'].shape[1] + 1)
-        return {k: (x, v) for k, v in s.items()}
+        nmax[0] = max(nmax[0], len(x))
+        line(ax, (x, s['model']), color, err=err, traces=traces)
+        for k, name in enumerate(refs):
+            ax.plot(x, spread(s[name], err)[0], color=color, alpha=0.8,
+                    marker=REF_MARKERS[k % len(REF_MARKERS)], **style)
 
     def note(rec):
         if keep is None:
@@ -467,23 +433,112 @@ def plot_heldout(records, prm, hue=None, rows=None, cols=None, where=None, refs=
         M = block_mask(rec, keep)
         return f'[{int(M.sum())}/{M.size} blocks]'
 
-    return _draw_grid(records, prm, curves_of, rows, cols, hue, where, err, traces, cmap,
-                      size, sharey, 'block', 'held-out ' + ylabel(perplexity, kl, renorm), note)
+    handles = [Line2D([], [], color='0.4', marker=REF_MARKERS[k % len(REF_MARKERS)],
+                      label=name, **style) for k, name in enumerate(refs)]
+    axs = _facets(records, prm, draw, rows, cols, hue, where, cmap, size, sharey, 'block',
+                  'held-out ' + ylabel(perplexity, kl, renorm), note, handles)
+    for ax in axs.flat:
+        ax.set_xticks(np.arange(1, nmax[0] + 1))
+    return axs
 
 
-# -- any function of a run's trace, on the grid ------------------------------------------
+# -- any plot of each run's trace, on the grid -------------------------------------------
+
+def plot_grid(records, prm, f, rows=None, cols=None, hue=None, where=None, data='trace',
+              refs=(), keep=None, xlabel=None, ylabel=None, cmap='viridis', size=(4, 3.5),
+              sharey=True):
+    """
+    Your own plot of each run, on plot_heldout's grid: f(ax, tr, color) draws one run
+    into its panel, given the run's trace() and its colour. Panels are by `rows` x `cols`;
+    with `hue`, each panel's runs draw into it in turn, one colour each (as seaborn's
+    FacetGrid.map_dataframe). The grid picks the runs, as in plot_heldout (see the
+    module docstring), titles the panels and makes the legend: the hues, then any label=
+    that f gives, once each.
+
+        tr.attrs['args']   the run's arguments (task and model), e.g. to normalise by k
+        data               what f gets: 'trace' (default), or 'record' for the record
+                           itself (no trace computed, much faster for large runs)
+        refs               reference predictors, as trace columns ref_<name>
+        keep               only the trace rows of the blocks block_mask keeps ('fixed')
+
+    Helpers for f: curve() makes a Series of a quantity by (sample, x); line() draws one
+    as plot_heldout does (centre and error bars over samples, optional traces); score()
+    and at_target() pick values out of the vector columns. f can also call anything else
+    on ax: scatter, hist, imshow, text, ...
+
+        test = lambda tr: tr[tr.final & tr.hidden]          # each block's test token
+        # plot_heldout's line, from the trace
+        plot_grid(records, prm, lambda ax, tr, c: line(ax, curve(test(tr), score), c), ...)
+        # how often the top token over the whole vocabulary is the right word, by block
+        plot_grid(records, prm, lambda ax, tr, c:
+                  line(ax, curve(test(tr), lambda t: t.top_any == t.word), c, err='iqr'), ...)
+        # a scatter: task mass against the score, at the test tokens
+        def f(ax, tr, c):
+            t = test(tr)
+            ax.scatter(t.task_mass, score(t, renorm=False), color=c, s=4, alpha=0.5)
+        plot_grid(records, prm, f, xlabel='task mass', ylabel='ll', ...)
+        # the model and a reference, labelled once in the legend
+        def f(ax, tr, c):
+            line(ax, curve(test(tr), score), c)
+            line(ax, curve(test(tr), lambda t: score(t, 'ref_bigram')), c, err=None,
+                 ls='--', label='bigram')
+        plot_grid(records, prm, f, refs={'bigram': partial(ngram, order=1, alpha=0.5)}, ...)
+    Returns the axes.
+    """
+    if data not in ('trace', 'record'):
+        raise ValueError(f"data is 'trace' or 'record', not {data!r}")
+
+    def draw(ax, rec, color):
+        if data == 'record':
+            return f(ax, rec, color)
+        tr = trace(rec, refs=refs, keep=keep)
+        if keep is not None:
+            tr = tr[tr['kept']]
+        tr.attrs['args'] = {**rec['task_args'], **rec['model_args']}
+        f(ax, tr, color)
+
+    return _facets(records, prm, draw, rows, cols, hue, where, cmap, size, sharey, xlabel, ylabel)
+
 
 def curve(df, y, x='block'):
     """
     Values of df's rows (trace rows, usually a selection) as a Series by (sample, x),
-    averaged over rows sharing one: what a plot_grid function returns. y is a column
-    name, a function of df, or an array; x a column ('block' is numbered from 1, as
-    plot_heldout does).
+    averaged over rows sharing one, for line(). y is a column name, a function of df, or
+    an array; x a column ('block' is numbered from 1, as plot_heldout does).
     """
     vals = df[y] if isinstance(y, str) else (y(df) if callable(y) else y)
     xs = df[x].to_numpy() + 1 if x == 'block' else df[x].to_numpy()
     idx = pd.MultiIndex.from_arrays([df['sample'].to_numpy(), xs], names=['sample', x])
     return pd.Series(np.asarray(vals, float), index=idx).groupby(level=[0, 1]).mean()
+
+
+def line(ax, values, color, err='std', traces=False, label=None, **kw):
+    """
+    One quantity against x, summarised over samples as plot_heldout draws it: the centre
+    and error bars by `err` (see plot_icl: 'std', 'iqr', a pair of quantiles, or None
+    for no bars), and with `traces` each sample's line too (True, or the opacity).
+    values: a Series by (sample, x), as curve() makes; a DataFrame with a row per sample
+    and a column per x; or (x, Y), Y (samples, len(x)). x that isn't numeric is plotted
+    as categories. kw go to errorbar (e.g. ls='--', marker='s').
+    """
+    if isinstance(values, tuple) and len(values) == 2:
+        x = np.asarray(values[0])
+        Y = np.asarray(values[1], float).reshape(-1, len(x))
+    elif isinstance(values, pd.DataFrame):
+        x, Y = values.columns.to_numpy(), values.to_numpy(float)
+    elif isinstance(values, pd.Series) and values.index.nlevels == 2:
+        W = values.groupby(level=[0, 1]).mean().unstack(level=1)
+        x, Y = W.columns.to_numpy(), W.to_numpy(float)
+    else:
+        raise TypeError("values is a Series by (sample, x) (see curve), a DataFrame (a row "
+                        f"per sample, a column per x), or (x, Y); not a {type(values).__name__}")
+    if not np.issubdtype(x.dtype, np.number) or np.issubdtype(x.dtype, np.bool_):
+        x = np.array([_show(v) for v in x.tolist()], dtype=object)    # as categories
+    if traces:
+        draw_traces(ax, x, Y, color, traces)
+    mu, e = spread(Y, err)
+    style = dict(marker='o', ms=6, lw=2, capsize=2) | kw
+    return ax.errorbar(x, mu, e, color=color, label=label, **style)
 
 
 def at_target(df, col='ll'):
@@ -504,52 +559,6 @@ def score(df, col='ll', renorm=True):
         mass = df['task_mass_assistant' if col.endswith('_assistant') else 'task_mass']
         out = out - np.log(mass.to_numpy(float))
     return out
-
-
-def plot_grid(records, prm, f, rows=None, cols=None, hue=None, where=None, refs=(),
-              keep=None, err='std', traces=False, xlabel=None, ylabel=None, cmap='viridis',
-              size=(4, 3.5), sharey=True):
-    """
-    Any quantity of each run, on plot_heldout's grid: f(tr) takes a run's trace() and
-    returns what to plot against what, for each sample. The summary over samples is by
-    `err` (see plot_icl), each sample's line too with `traces`; one line per value of
-    `hue`, panels by `rows` x `cols`, each a single run (see the module docstring).
-
-    f returns a Series by (sample, x) -- curve(rows, y, x) makes one --, a DataFrame
-    with a row per sample and a column per x, or (x, Y); or a dict of such, {name: ...},
-    whose first is the run's line and the others extra dashed lines (e.g. a reference),
-    named in the legend. x that isn't numeric is plotted as categories.
-
-    tr.attrs['args'] holds the run's arguments (task and model), e.g. to normalise by k.
-    refs: reference predictors, as trace columns ref_<name>. keep: only the trace rows
-    of the blocks block_mask keeps (e.g. 'fixed').
-
-        test = lambda tr: tr[tr.final & tr.hidden]           # each block's test token
-        # plot_heldout, from the user span (equal in 'raw'), renormalised
-        plot_grid(records, prm, lambda tr: curve(test(tr), score), ...)
-        # how often the model's top token over the vocabulary is the right word
-        plot_grid(records, prm, lambda tr: curve(test(tr), lambda t: t.top_any == t.word),
-                  ylabel='top token right', ...)
-        # task mass along the block, every hidden token, by trial
-        plot_grid(records, prm, lambda tr: curve(tr[tr.hidden], 'task_mass', x='trial'), ...)
-        # the model and a reference
-        plot_grid(records, prm, lambda tr: {'model': curve(test(tr), score),
-                  'bigram': curve(test(tr), lambda t: score(t, 'ref_bigram'))},
-                  refs={'bigram': partial(ngram, order=1, alpha=0.5)}, ...)
-    Returns the axes.
-    """
-    def curves_of(rec):
-        tr = trace(rec, refs=refs, keep=keep)
-        if keep is not None:
-            tr = tr[tr['kept']]
-        tr.attrs['args'] = {**rec['task_args'], **rec['model_args']}
-        out = f(tr)
-        if not isinstance(out, dict):
-            out = {ylabel or 'value': out}
-        return {k: _as_curve(v) for k, v in out.items()}
-
-    return _draw_grid(records, prm, curves_of, rows, cols, hue, where, err, traces, cmap,
-                      size, sharey, xlabel, ylabel)
 
 
 # -- one run, token by token -----------------------------------------------------------
