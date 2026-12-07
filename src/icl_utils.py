@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 
 
 from vocabulary import TokenEquivalence, Vocabulary    # defined there; importable from here too
-from icl_probe import Layout
+from icl_probe import Layout, as_probes, attach
 
 
 def split_block(trials, k_show=None, k_hide=None):
@@ -467,10 +467,16 @@ class ChatLM:
         positions instead, each attending to the earlier ones through the KV cache, and the
         intermediates are (block x T). check_blocked_scoring() compares the two ways.
 
-        probe: an icl_probe.Probe, attached to the transformers modules for this pass only.
+        probe: an icl_probe.Probe, or a list of them, attached to the transformers modules for
+        this pass only.
         """
+        return self._hidden(ids, probe)
+
+    def _hidden(self, ids, probe=None):
+        """hidden_states, without its torch.no_grad (forward(grad=True) runs it with grad)."""
+        self._check_probes(probe)
         with (self.plain_hf() if self.bypass_bridge else nullcontext()), \
-                (nullcontext() if probe is None else probe.attached(self, len(ids))):
+                attach(probe, self, len(ids)):
             if self.sdpa_ok:
                 with self.attention('sdpa'), self._kernels():
                     out = self.hf_model.model(input_ids=ids[None], use_cache=False)
@@ -526,13 +532,12 @@ class ChatLM:
         when scoring through the bridge, the logits themselves. rep_logits turns them into
         logits; full_kl compares two sets of them over the whole vocabulary.
 
-        probe: an icl_probe.Probe to attach for the forward pass (see icl_probe). Its positions
-        come from probe.prepare(layout), which run_trial and answer call; scoring directly,
-        call it yourself or use where='all' or an array of positions.
+        probe: an icl_probe.Probe, or a list of them, to attach for the forward pass (see
+        icl_probe). Their positions come from prepare(layout), which score_layout, run_trial
+        and answer call; scoring directly, call it yourself or use where='all' or an array of
+        positions.
         """
-        if probe is not None and not (self._scores_hidden and self.bypass_bridge):
-            raise ValueError("probes hook the transformers modules, so they need the chunked "
-                             "scoring path with bypass_bridge=True (and hf_model given)")
+        self._check_probes(probe)
         if not self._scores_hidden:
             return self.score_bridge(ids, task_toks, equiv, keep)
         h = self.hidden_states(ids, probe)
@@ -559,6 +564,11 @@ class ChatLM:
         rep = None if keep is None else logits[torch.as_tensor(keep, device=logits.device)].clone()
         del logits
         return (lp, top_ids, top_lp) if keep is None else (lp, top_ids, top_lp, rep)
+
+    def _check_probes(self, probe):
+        if as_probes(probe) and not (self._scores_hidden and self.bypass_bridge):
+            raise ValueError("probes hook the transformers modules, so they need the chunked "
+                             "scoring path with bypass_bridge=True (and hf_model given)")
 
     @property
     def _scores_hidden(self):
@@ -587,13 +597,102 @@ class ChatLM:
         idx = torch.as_tensor(np.searchsorted(kept, pos[valid]), device=rep.device)
         return valid, rep[idx]
 
+    # -- a trial: rendered once, scored as often as needed ----------------------------
+
+    @torch.no_grad()
+    def render(self, mode, blocks, task_toks, k_show=None, k_hide=None, system_prompt=None,
+               think=True, thinking_budget=4000, block_text=None, block_delim=None, reason=True,
+               **template_kwargs):
+        """
+        The sequence a trial is scored on, as an icl_probe.Layout: the prompt (build_prompt;
+        the arguments are its), then when thinking the model's own reasoning (up to
+        thinking_budget tokens; reason=False closes the thought at once, as answer does), then
+        the target. Its spans are build_prompt's, with the target as the final block's
+        'assistant' span. Generation happens here, once: score_layout then scores the same
+        sequence as many times as needed, e.g. clean and with different patches.
+        """
+        if not think and mode != 'raw':
+            template_kwargs = {**template_kwargs, **self.no_think_kwargs}
+        input_ids, spans, target = self.build_prompt(
+            mode, blocks, task_toks, k_show, k_hide, system_prompt, think,
+            block_text=block_text, block_delim=block_delim, **template_kwargs)
+        input_ids, target = input_ids.to(self.device), target.to(self.device)
+        n_prompt = len(input_ids)
+        input_ids = self.open_answer(input_ids, mode, think, thinking_budget if reason else None)
+        L = len(input_ids)
+        seq = torch.cat([input_ids, target]).cpu()
+        return Layout(seq, list(spans) + [('assistant', len(blocks) - 1, L, len(seq))], n_prompt, L)
+
+    @torch.no_grad()
+    def score_layout(self, layout, task_toks, equiv=None, probe=None, keep=None):
+        """
+        Score a rendered trial (see render). Returns logp_ctx, ans, top, as run_trial does
+        (logp_ctx and top keyed by the layout's spans; ans the log-probs at the start of the
+        target), and with keep (as in score) a 4th value, what the logits at those positions
+        are made from. probe: a Probe or a list of them (see icl_probe), prepared on this
+        layout and attached for the pass.
+        """
+        for p in as_probes(probe):
+            p.prepare(layout)
+        lp, top_ids, top_lp, *rep = self.score(layout.ids.to(self.device), task_toks, equiv,
+                                               keep, probe)
+
+        def by_span(a, fill):
+            return {(r, b): span_rows(a, s, e, fill) for r, b, s, e in layout.spans}
+
+        logp_ctx = by_span(lp, np.nan)
+        top = {'ids': by_span(top_ids, -1), 'lp': by_span(top_lp, np.nan)}
+        # generation can leave tensors in reference cycles; collect them, then hand the
+        # freed GPU blocks back so memory doesn't creep up across trials
+        gc.collect()
+        torch.cuda.empty_cache()
+        out = (logp_ctx, lp[layout.start - 1], top)
+        return out if keep is None else out + (rep[0],)
+
+    def forward(self, seq, probe=None, grad=False):
+        """
+        Final hidden states (T, d_model) from one pass over seq: a Layout (from render; probes
+        are then prepared on it) or a 1-d tensor of ids. probe: a Probe or a list of them. With
+        grad=True the pass keeps its graph, so gradients flow into what a Patch writes (its
+        value, and its fn's parameters, e.g. DAS's W); the weights are frozen first
+        (requires_grad False), so nothing else gets gradients, and the pass costs memory for the
+        graph through every layer after the first patched one.
+        """
+        ids = self._ids_for(seq, probe)
+        if not grad:
+            return self.hidden_states(ids, probe)
+        self._freeze()
+        with torch.enable_grad():
+            return self._hidden(ids, probe)
+
+    def logits(self, seq, rows, probe=None, grad=False):
+        """Full-vocabulary logits (len(rows), vocab) at positions `rows` of seq, from one pass
+        as forward makes it. Position t predicts token t + 1: a Layout's target is predicted
+        by rows layout.start - 1 ... layout.T - 2 (layout.start - 1 alone for its first token)."""
+        with torch.set_grad_enabled(grad):
+            h = self.forward(seq, probe, grad)
+            rows = torch.as_tensor(np.atleast_1d(np.asarray(rows)), dtype=torch.long, device=h.device)
+            return self.logits_from_hidden(h[rows])
+
+    def _ids_for(self, seq, probe):
+        if isinstance(seq, Layout):
+            for p in as_probes(probe):
+                p.prepare(seq)
+            return seq.ids.to(self.device)
+        return torch.as_tensor(seq, dtype=torch.long, device=self.device)
+
+    def _freeze(self):
+        """Stop the weights collecting gradients, once (forward with grad=True)."""
+        if any(p.requires_grad for p in self.hf_model.parameters()):
+            self.hf_model.requires_grad_(False)
+
     @torch.no_grad()
     def run_trial(self, mode, blocks, task_toks, k_show=None, k_hide=None, system_prompt=None,
                   think=True, thinking_budget=4000, equiv=None, block_text=None,
                   block_delim=None, return_hidden=False, probe=None, **template_kwargs):
         """
-        Build the prompt, think if asked (not in 'raw' mode), and score it. block_text and
-        block_delim: as in build_prompt.
+        Build the prompt, think if asked (not in 'raw' mode), and score it: render, then
+        score_layout. block_text and block_delim: as in build_prompt.
 
         Returns logp_ctx, ans, input_ids, top:
           logp_ctx  {(role, block): (span length + 1, len(task_toks))} task-token log-probs
@@ -609,48 +708,23 @@ class ChatLM:
         rowed like logp_ctx, of what those rows' logits are made from (see score's keep), on
         the GPU, for run_isolated's full-vocabulary KL. valid marks the rows that something
         predicts; rows has one entry per valid row.
-        probe: an icl_probe.Probe attached while the trial is scored (prompt, reasoning and
-        target in one pass), with the trial's Layout; a Recorder's result is then at probe.last.
+        probe: an icl_probe.Probe, or a list of them, attached while the trial is scored
+        (prompt, reasoning and target in one pass), with the trial's Layout; a Recorder's
+        result is then at probe.last.
         """
-        if not think and mode != 'raw':
-            template_kwargs = {**template_kwargs, **self.no_think_kwargs}
-        input_ids, spans, target = self.build_prompt(
-            mode, blocks, task_toks, k_show, k_hide, system_prompt, think,
-            block_text=block_text, block_delim=block_delim, **template_kwargs)
-        input_ids, target = input_ids.to(self.device), target.to(self.device)
-        n_prompt = len(input_ids)
-        input_ids = self.open_answer(input_ids, mode, think, thinking_budget)
-
-        L = len(input_ids)
-        seq = torch.cat([input_ids, target])
-        if probe is not None:
-            probe.prepare(Layout(seq.cpu(), spans + [('assistant', len(blocks) - 1, L, len(seq))],
-                                 n_prompt, L))
-        positions = {(r, b): np.arange(s - 1, e) for r, b, s, e in spans}     # as span_rows
-        positions[('assistant', len(blocks) - 1)] = np.arange(L - 1, L + len(target))
+        layout = self.render(mode, blocks, task_toks, k_show, k_hide, system_prompt, think,
+                             thinking_budget, block_text, block_delim, **template_kwargs)
+        positions = {(r, b): np.arange(s - 1, e) for r, b, s, e in layout.spans}  # as span_rows
         keep = None
         if return_hidden:
             keep = np.unique(np.concatenate(list(positions.values())))
             keep = keep[keep >= 0]
-        lp, top_ids, top_lp, *rep = self.score(seq, task_toks, equiv, keep, probe)
-
-        def by_span(a, fill):
-            out = {(r, b): span_rows(a, s, e, fill) for r, b, s, e in spans}
-            out[('assistant', len(blocks) - 1)] = a[L - 1 : L + len(target)]
-            return out
-
-        logp_ctx = by_span(lp, np.nan)
-        top = {'ids': by_span(top_ids, -1), 'lp': by_span(top_lp, np.nan)}
-
-        # generation can leave tensors in reference cycles; collect them, then hand the
-        # freed GPU blocks back so memory doesn't creep up across trials
-        gc.collect()
-        torch.cuda.empty_cache()
+        logp_ctx, ans, top, *rep = self.score_layout(layout, task_toks, equiv, probe, keep)
+        input_ids = layout.ids[:layout.start].to(self.device)
         if return_hidden:
             ref = {k: self._rows_of(rep[0], keep, p) for k, p in positions.items()}
-            return logp_ctx, lp[L - 1], input_ids, top, ref
-        return logp_ctx, lp[L - 1], input_ids, top
-
+            return logp_ctx, ans, input_ids, top, ref
+        return logp_ctx, ans, input_ids, top
 
     @torch.no_grad()
     def answer(self, mode, blocks, task_toks, k_show=None, k_hide=None, system_prompt=None,
@@ -669,22 +743,12 @@ class ChatLM:
         differ only by the reasoning. Not thinking, or in 'raw' mode, reason doesn't apply.
         probe: as in run_trial. block_delim: as in build_prompt.
         """
-        if not think and mode != 'raw':
-            template_kwargs = {**template_kwargs, **self.no_think_kwargs}
-        ids, spans, target = self.build_prompt(mode, blocks, task_toks, k_show, k_hide,
-                                               system_prompt, think, block_text=block_text,
-                                               block_delim=block_delim, **template_kwargs)
-        n_prompt = len(ids)
-        ids = self.open_answer(ids.to(self.device), mode, think,
-                               thinking_budget if reason else None)
-        target = target.to(self.device)
-        L = len(ids)
-        seq = torch.cat([ids, target])
-        if probe is not None:
-            probe.prepare(Layout(seq.cpu(), spans + [('assistant', len(blocks) - 1, L, len(seq))],
-                                 n_prompt, L))
-        lp, top_ids, top_lp = self.score(seq, task_toks, equiv, probe=probe)
-        rows = slice(L - 1, L + len(target))
+        layout = self.render(mode, blocks, task_toks, k_show, k_hide, system_prompt, think,
+                             thinking_budget, block_text, block_delim, reason, **template_kwargs)
+        for p in as_probes(probe):
+            p.prepare(layout)
+        lp, top_ids, top_lp = self.score(layout.ids.to(self.device), task_toks, equiv, probe=probe)
+        rows = slice(layout.start - 1, layout.T)
         gc.collect()
         torch.cuda.empty_cache()
         return lp[rows], {'ids': top_ids[rows], 'lp': top_lp[rows]}

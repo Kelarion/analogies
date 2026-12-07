@@ -13,7 +13,7 @@ delimiter. Its labels pass through three levels on the way to the model:
                     (ICLModel binds them); None until then
 
 An Episode stores the grammar tokens and the code, and derives the symbols, so each kind of
-change touches one thing: the structure (with_trial), the labelling (with_code), the words
+change touches one thing: the structure (with_trial, with_block), the labelling (with_code), the words
 (with_words). Each returns a new Episode, recording what it changed in .edits.
 
 What sampling drew is stored and the rest derived: X, B, V and the symbols' Y are the
@@ -140,6 +140,36 @@ class Episode:
         blocks = self.blocks[:b] + (tuple(blk),) + self.blocks[b + 1:]
         return self._edited(('trial', b, j, tuple(int(t) for t in old), tuple(int(t) for t in toks)),
                             blocks=blocks, probs=None)
+
+    def with_block(self, b, trials, context=None, probs=None, note=None):
+        """Block b's trials all replaced by `trials` (grammar tokens; a delimiter is added
+        to each missing one), its context by `context` (kept if None). probs: one row per
+        position of the new block, the distributions its tokens were drawn from (as the
+        task's sampler gives them), which keeps the episode's probs known; None makes them
+        unknown, as with_trial does. The edit is recorded with `note`."""
+        b = range(self.n_blocks)[b]
+        dt = self.blocks[b][0].dtype
+        new = []
+        for t in trials:
+            t = np.asarray(t, dtype=dt)
+            if not len(t) or t[-1] != 0:
+                t = np.append(t, 0)
+            if (t[:-1] == 0).any():
+                raise ValueError("a trial has one delimiter, at its end")
+            new.append(t)
+        blocks = self.blocks[:b] + (tuple(new),) + self.blocks[b + 1:]
+        contexts = self.contexts
+        if context is not None:
+            contexts = self.contexts[:b] + (context,) + self.contexts[b + 1:]
+        P = None
+        if probs is not None and self.probs is not None:
+            probs = np.asarray(probs)
+            if len(probs) != sum(len(t) for t in new):
+                raise ValueError(f"{len(probs)} rows of probs for {sum(len(t) for t in new)} positions")
+            start = sum(len(t) for blk in self.blocks[:b] for t in blk)
+            end = start + sum(len(t) for t in self.blocks[b])
+            P = np.concatenate([self.probs[:start], probs, self.probs[end:]])
+        return self._edited(('block', b, note), blocks=blocks, contexts=contexts, probs=P)
 
     def with_code(self, b, perm):
         """Block b relabelled: grammar token r takes the symbol grammar token perm[r] had,

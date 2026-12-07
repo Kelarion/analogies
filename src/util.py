@@ -2623,7 +2623,8 @@ def group_mean(X, groups, axis=-1):
 
     ## Use magical function `at'
     np.add.at(Xavg, inv, np.swapaxes(X, 0, axis))
-    Xavg = Xavg/counts[:,*([None]*(len(shp)-1))]
+    Xavg = 
+    /counts[:,*([None]*(len(shp)-1))]
 
     return np.swapaxes(Xavg, 0, axis)
 

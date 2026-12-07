@@ -1,6 +1,6 @@
 """
-Looking inside the model while ChatLM scores a sequence: recording activations now, editing
-them later.
+Looking inside the model while ChatLM scores a sequence, and changing what is there: Recorder
+reads activations, Patch writes them.
 
 A Probe says what to look at (sites, layers, sequence positions). ChatLM attaches it to the
 forward pass that scores a trial: the single pass over prompt, reasoning and target that
@@ -15,6 +15,25 @@ that amplify bf16 rounding (Gemma 4) the two can differ noticeably, as the logit
     r = rec.last                                     # a Recording
     r.get('resid_post', where=('user', 0))           # (n_layers, n_tokens, d_model), float32
     r.get('resid_post', layer=12, where='target')    # (n_tokens, d_model)
+
+Patching: render each sequence once (with its reasoning, if any), read from one, write into
+the other. ICLModel.render and ICLModel.score do this for episodes (ChatLM.render and
+score_layout underneath, for token sequences):
+
+    lb, ls = model.render(lm, base), model.render(lm, source)        # Layouts
+    where = at(('user', -1), -2)                     # the final block's second-last token
+    rec = Recorder(['resid_post'], layers=[20], where=where)
+    model.score(lm, source, ls, probe=rec)
+    x = rec.last.get('resid_post', layer=20, dtype=None)            # (1, d_model)
+    lp, ans, top = model.score(lm, base, lb, probe=Patch('resid_post', 20, where, x))
+
+A Patch writes a value (rows from another sequence, a mean, zeros), a function of what is
+there (fn), or a function of both (a transfer, e.g. interchange(W) for DAS). Each sequence's
+where= is resolved on its own Layout, so base and source may differ in length as long as both
+pick the same number of positions. Several probes go in a list, and act in that order at
+each site: [Patch(...), Recorder(...)] records what the patch left. With grad=True,
+ChatLM.forward and ChatLM.logits let gradients flow into what a Patch writes (the weights are
+frozen), which is what fitting DAS's W needs.
 
 In an experiment, give the model a probe; it isn't a field, so save names don't change:
 
@@ -54,7 +73,7 @@ Recorder returns nothing. An intervention is a Probe subclass whose visit return
 tensor; it then changes what score() measures, but not the reasoning, which is generated
 before the probe is attached (steering the reasoning would need the hooks during generate).
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -123,8 +142,17 @@ class Layout:
         return [(r, b) for r, b, _, _ in self.spans if role is None or r == role]
 
     def span(self, key):
-        for r, b, s, e in self.spans:
-            if (r, b) == tuple(key):
+        """(start, end) of the span `key`, e.g. ('user', 0); a negative block counts from the
+        last of that role's spans, so ('user', -1) is the final block's and ('assistant', -1)
+        the target."""
+        role, b = key
+        if b < 0:
+            blocks = sorted(bb for r, bb, _, _ in self.spans if r == role)
+            if -b > len(blocks):
+                raise KeyError(f"no span {key!r}; there are {self.keys()}")
+            b = blocks[b]
+        for r, bb, s, e in self.spans:
+            if (r, bb) == (role, b):
                 return s, e
         raise KeyError(f"no span {key!r}; there are {self.keys()}")
 
@@ -177,6 +205,17 @@ def _is_key(w):
             and isinstance(w[1], (int, np.integer)))
 
 
+def at(where, index):
+    """A where= spec: the positions `where` picks, indexed by `index` (an int, a slice or an
+    array; negative counts from the end). E.g. at(('user', -1), -1) the last token of the
+    final block's user span, at('target', 0) the first token of the target, at('spans',
+    slice(-5, None)) the last five span tokens."""
+    def pick(layout):
+        return np.atleast_1d(layout.positions(where)[index])
+    pick.__qualname__ = f'at({where!r}, {index!r})'
+    return pick
+
+
 # -- the hooks ------------------------------------------------------------------------------
 
 class _Pass:
@@ -185,13 +224,14 @@ class _Pass:
     def __init__(self, pos, n):
         self.pos, self.n = pos, n
         self.start, self.blen = 0, None
-        self.sel_np, self.sel, self.calls = None, {}, {}
+        self.sel_np, self.sel, self.calls, self.rows = None, {}, {}, slice(0, 0)
 
     def block(self, blen):
         """A new block of blen positions starts at self.start."""
         self.blen = blen
         lo, hi = np.searchsorted(self.pos, [self.start, self.start + blen])
         self.sel_np = self.pos[lo:hi] - self.start
+        self.rows = slice(int(lo), int(hi))         # which of the wanted positions these are
         self.sel, self.calls = {}, {}
 
     def sel_on(self, device):
@@ -208,7 +248,8 @@ class Probe:
     sites       site names (see the module docstring)
     layers      None for every layer; an int or ints (negative counts from the end), or a range
     where       which positions (see the module docstring); fixed for each pass by prepare(),
-                which run_trial and answer call with the trial's Layout
+                which ChatLM calls with the trial's Layout (score_layout, forward and logits
+                given a Layout, run_trial, answer)
     layer_path  the decoder layers' dotted name, if decoder_layers can't find them
     """
 
@@ -222,12 +263,14 @@ class Probe:
 
     # -- what subclasses override
 
-    def visit(self, key, x, sel):
+    def visit(self, key, x, sel, rows):
         """x: the site's tensor for the current block, (1, block, ...), where the model has it;
         sel: indices into the block of the wanted positions (a long tensor on x's device; blocks
-        arrive in order, so concatenating each block's x[0, sel] gives the positions in order).
+        arrive in order, so concatenating each block's x[0, sel] gives the positions in order);
+        rows: which of the wanted positions those are, a slice into self.positions.
         key: (site, layer), (site, layer, k) for a layer's k-th reuse within a pass (looped
-        models), ('final', None). Return None to leave x alone, or a tensor to replace it."""
+        models), ('final', None). Return None to leave x alone, or a tensor to replace it
+        (never change x in place)."""
         return None
 
     def _begin(self, n, pos):
@@ -261,8 +304,8 @@ class Probe:
             return np.arange(n)
         if not (callable(self.where) or isinstance(self.where, (str, tuple, list, set, frozenset))):
             return np.unique(np.asarray(self.where, dtype=np.int64))
-        raise ValueError(f"where={self.where!r} needs the trial's layout: score through run_trial "
-                         "or answer, or call prepare() first")
+        raise ValueError(f"where={self.where!r} needs the trial's layout: pass a Layout (from "
+                         "render) to score_layout, forward or logits, or call prepare() first")
 
     @contextmanager
     def attached(self, lm, n):
@@ -322,7 +365,7 @@ class Probe:
             raise RuntimeError(f"{key}: expected a (1, {st.blen}, ...) tensor, got {shape}")
         k = st.calls.get(key, 0)
         st.calls[key] = k + 1
-        return self.visit(key if k == 0 else (*key, k), x, st.sel_on(x.device))
+        return self.visit(key if k == 0 else (*key, k), x, st.sel_on(x.device), st.rows)
 
     def _post(self, st, key, module, args, kwargs, output):
         x = output[0] if isinstance(output, tuple) else output
@@ -340,6 +383,29 @@ class Probe:
             raise RuntimeError(f"{key}: can't find the module's input among {list(kwargs)}")
         new = self._at(st, key, kwargs[name])
         return None if new is None else (args, {**kwargs, name: new})
+
+
+def as_probes(probe):
+    """None, a Probe, or a list of Probes, as a list."""
+    if probe is None:
+        return []
+    probes = [probe] if isinstance(probe, Probe) else list(probe)
+    bad = [p for p in probes if not isinstance(p, Probe)]
+    if bad:
+        raise TypeError(f"not a Probe: {bad[0]!r}")
+    if len({id(p) for p in probes}) < len(probes):
+        raise ValueError("the same probe is in the list twice")
+    return probes
+
+
+@contextmanager
+def attach(probe, lm, n):
+    """Every probe in `probe` (None, a Probe or a list) attached for one pass over n positions,
+    in order: at a site several probes look at, the earlier ones act first."""
+    with ExitStack() as stack:
+        for p in as_probes(probe):
+            stack.enter_context(p.attached(lm, n))
+        yield
 
 
 # -- recording -----------------------------------------------------------------------------
@@ -415,20 +481,24 @@ class Recorder(Probe):
       keep=callable   passed to keep(recording) (e.g. to write it to disk) and only kept at .last
     dtype: what to store as (None: the model's dtype, bf16). Converting bf16 to float16 risks
     overflow on models with massive activations; convert to float32 when reading instead.
+    device: where to store ('cpu'; None: where the model has it, e.g. to feed a Patch on the
+    GPU many times over without copying).
     """
 
     def __init__(self, sites=('resid_post',), layers=None, where='spans', dtype=None,
-                 keep='all', layer_path=None):
+                 keep='all', layer_path=None, device='cpu'):
         super().__init__(sites, layers, where, layer_path)
         if not (keep in ('all', 'last') or callable(keep)):
             raise ValueError("keep: 'all', 'last' or a function of the recording")
-        self.dtype, self.keep = dtype, keep
+        self.dtype, self.keep, self.device = dtype, keep, device
         self.recordings, self.last, self._buf = [], None, None
 
-    def visit(self, key, x, sel):
+    def visit(self, key, x, sel, rows):
         if len(sel):
-            self._buf.setdefault(key, []).append(
-                x[0, sel].detach().to('cpu', self.dtype or x.dtype))
+            t = x[0, sel].detach()                  # advanced indexing: already a copy
+            if self.device is not None:
+                t = t.to(self.device)
+            self._buf.setdefault(key, []).append(t.to(self.dtype or x.dtype))
         return None
 
     def _begin(self, n, pos):
@@ -453,3 +523,94 @@ class Recorder(Probe):
     @property
     def nbytes(self):
         return sum(r.nbytes for r in self.recordings)
+
+
+# -- writing -------------------------------------------------------------------------------
+
+class Patch(Probe):
+    """
+    A Probe that writes: for one pass, the rows of the chosen positions at one site of one
+    layer are replaced.
+
+        Patch(site, layer, where, value)          value's rows written at the positions
+        Patch(site, layer, where, fn=f)           f(x): x the rows there now, (n, ...)
+        Patch(site, layer, where, value, fn=f)    f(x, v): v value's rows; a transfer, such as
+                                                  interchange(W) for DAS
+
+    site, layer  as for a Recorder; layer may be negative, and is None for 'final'
+    where        the positions written (any where= spec), resolved on the Layout of the
+                 sequence this pass runs on; the j-th of them gets value's j-th row
+    value        a tensor (n_positions, ...) shaped like the site's rows, e.g. another
+                 sequence's Recording.get(..., dtype=None); any device and dtype (each block's
+                 rows are moved to the model's device, and the result cast to its dtype)
+    fn           applied to the rows of each block in turn when a model runs in blocks
+                 (prefill_block, Inkling 2), so it must treat rows independently
+    keep_before  also keep what was there, on the CPU, at .before (n_positions, ...)
+
+    Only a layer's first call in a pass is patched (looped models call some layers again).
+    After the pass, .written is how many positions were written: all of them, or the pass
+    raises. Gradients flow through value and fn into whatever they came from, when the pass
+    runs with grad=True (ChatLM.forward and ChatLM.logits); the weights are frozen.
+    """
+
+    def __init__(self, site, layer, where, value=None, fn=None, keep_before=False,
+                 layer_path=None):
+        if value is None and fn is None:
+            raise ValueError("give a value, a function (fn) or both")
+        if (site == 'final') != (layer is None):
+            raise ValueError("layer=None goes with site 'final' (which has no layer), and only with it")
+        super().__init__([site], [] if site == 'final' else [layer], where, layer_path)
+        self.site, self.layer, self.fn, self.keep_before = site, layer, fn, keep_before
+        self.value = None if value is None else torch.as_tensor(value)
+        self.written, self.before, self._before = 0, None, None
+
+    def visit(self, key, x, sel, rows):
+        if len(key) == 3 or not len(sel):          # a looped layer's later calls: left alone
+            return None
+        old = x[0, sel]
+        if self.keep_before:
+            self._before.append(old.detach().to('cpu'))
+        if self.value is None:
+            new = self.fn(old)
+        else:
+            v = self.value[rows].to(x.device)
+            new = v if self.fn is None else self.fn(old, v)
+        if tuple(new.shape) != tuple(old.shape):
+            raise ValueError(f"{key}: writing rows of shape {tuple(new.shape)} where the model "
+                             f"has {tuple(old.shape)}")
+        y = x.clone()
+        y[0, sel] = new.to(x.dtype)
+        self.written += len(sel)
+        return y
+
+    def _begin(self, n, pos):
+        if self.value is not None and len(self.value) != len(pos):
+            raise ValueError(f"the value has {len(self.value)} rows, and where= picks "
+                             f"{len(pos)} positions in this sequence")
+        self.written, self.before = 0, None
+        self._before = [] if self.keep_before else None
+
+    def _end(self, n, pos):
+        if self.keep_before:
+            self.before = torch.cat(self._before) if self._before else None
+        self._before = None
+        if self.written != len(pos):
+            raise RuntimeError(f"wrote {self.written} of {len(pos)} positions at "
+                               f"{(self.site, self.layer)}: the site didn't run at all of them")
+
+    def __repr__(self):
+        what = ('value' if self.fn is None else 'fn(value)') if self.value is not None else 'fn'
+        return f"Patch({self.site!r}, {self.layer!r}, where={self.where!r}, {what})"
+
+
+def interchange(W):
+    """A transfer for Patch(site, layer, where, value=source rows, fn=interchange(W)): the
+    base's rows with their component in the span of W's rows replaced by the source's,
+        x + (s - x) W^T W        (x the base's rows, s the source's; W (k, d_model)),
+    computed in float32. W's rows must be orthonormal, as in DAS, where W is fitted: then
+    k = d_model is a full patch and k = 0 none. W may require grad."""
+    def fn(x, s):
+        Wf = W.to(device=x.device, dtype=torch.float32)
+        x32 = x.float()
+        return x32 + ((s.float() - x32) @ Wf.T) @ Wf
+    return fn

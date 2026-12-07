@@ -157,39 +157,28 @@ class ICLModel(sxp.Model):
         if prompt is not None and self.k_show == 0 and prompts.needs_prefix(**prompt):
             raise ValueError("the hint names the start of each final trial, so it needs k_show > 0")
         lm = get_lm(self.model_name, self.prepend_bos)
-        rng = np.random.default_rng(self.seed)
-        pool = vocabulary.get_pool(self.tokens, lm.tokenizer, self.delim, self.equiv)
-
-        template_kwargs = {} if self.effort is None else {'reasoning_effort': self.effort}
-        equiv = pool.equiv
+        pool, assigner = self.words(lm)
 
         # top_ids, top_lp: the most likely token over the whole vocabulary and over text
         # only, per row of logp_ctx (see ChatLM.run_trial); top_vocab decodes their ids
         self.metrics = {'logp_ctx': [], 'ans': [], 'task_tokens': [], 'prompts': [],
                         'top_ids': [], 'top_lp': [], 'top_vocab': {},
                         **save_form(episodes)}     # each record's task_toks set below
-        assigner = None
         space = geometry.get_space(self.embedding, pool, lm, self.model_name)
         self.metrics['similarity'], self.metrics['similarity_info'] = [], space.info()
-        if self._geometry is not None:
-            assigner = geometry.get_assigner(self._geometry, pool, lm, self.model_name)
+        if assigner is not None:
             self.metrics['geometry'] = []
             self.metrics['geometry_codes'] = assigner.cats.meta   # how any stored fits were made
-        for i, ep in enumerate(episodes):
-            ep, info = self.bind(ep, pool, assigner, rng)
+        bound, infos = self.bind_all(lm, episodes)
+        for i, (ep, info) in enumerate(zip(bound, infos)):
             if info is not None:
                 self.metrics['geometry'].append(info)
             self.metrics['episodes'][i]['task_toks'] = ep.task_toks
             self.metrics['similarity'].append(space.cosines(ep.task_toks).astype(np.float16))
 
-            system_prompt, block_text = self._prompt(lm, ep)
-            lp, a, ids, top = lm.run_trial(
-                self.mode, ep.symbols(), ep.task_toks, k_show=self.k_show, k_hide=self.k_hide,
-                system_prompt=system_prompt, think=self.think,
-                thinking_budget=self.thinking_budget, equiv=equiv, block_text=block_text,
-                block_delim=self.block_delim,
-                effort_without_thinking=self.effort_without_thinking, probe=self.probe,
-                **template_kwargs)
+            layout = self.render(lm, ep)
+            lp, a, top = self.score(lm, ep, layout, self.probe)
+            ids = layout.ids[:layout.start]
 
             self.metrics['logp_ctx'].append(lp)
             self.metrics['ans'].append(a)
@@ -202,6 +191,41 @@ class ICLModel(sxp.Model):
             self.metrics['task_tokens'].append(lm.tokenizer.convert_ids_to_tokens(ep.task_toks))
             self.metrics['prompts'].append(lm.tokenizer.decode(ids))
             print(f'[{i + 1}/{len(episodes)}] done', flush=True)
+
+    # -- one episode at a time: what fit does, step by step, for interactive use
+
+    def words(self, lm):
+        """(pool, assigner): the words this model's symbols are written as, for lm's tokenizer,
+        and how a sample's are chosen (assigner None without a geometry); built once."""
+        pool = vocabulary.get_pool(self.tokens, lm.tokenizer, self.delim, self.equiv)
+        assigner = (None if self._geometry is None else
+                    geometry.get_assigner(self._geometry, pool, lm, self.model_name))
+        return pool, assigner
+
+    def bind_all(self, lm, episodes):
+        """The episodes with their words chosen as fit chooses them (the same draws, from
+        self.seed): (episodes, geometry info of each, None without a geometry)."""
+        pool, assigner = self.words(lm)
+        rng = np.random.default_rng(self.seed)
+        out = [self.bind(ep, pool, assigner, rng) for ep in episodes]
+        return [ep for ep, _ in out], [info for _, info in out]
+
+    def render(self, lm, ep):
+        """The sequence a bound episode is scored on, as an icl_probe.Layout (prompt, any
+        reasoning, target; see ChatLM.render). Any reasoning is generated here, once."""
+        system_prompt, block_text = self._prompt(lm, ep)
+        template_kwargs = {} if self.effort is None else {'reasoning_effort': self.effort}
+        return lm.render(self.mode, ep.symbols(), ep.task_toks, k_show=self.k_show,
+                         k_hide=self.k_hide, system_prompt=system_prompt, think=self.think,
+                         thinking_budget=self.thinking_budget, block_text=block_text,
+                         block_delim=self.block_delim,
+                         effort_without_thinking=self.effort_without_thinking, **template_kwargs)
+
+    def score(self, lm, ep, layout, probe=None):
+        """logp_ctx, ans, top for a rendered episode, as fit records them (ChatLM.score_layout),
+        with probe (a Probe or a list of them; see icl_probe) attached."""
+        pool, _ = self.words(lm)
+        return lm.score_layout(layout, ep.task_toks, pool.equiv, probe)
 
     def bind(self, ep, pool, assigner=None, rng=None):
         """The episode with its words chosen: (episode, geometry info or None). Draws from the
@@ -232,4 +256,4 @@ class ICLModel(sxp.Model):
                              vocabulary.base_pool(self.tokens),
                              prompts.finals_of(splits, ep.code, word))
         system = {'role': 'system', 'content': out['system']} if out['system'] else None
-        return system, out['blocks'] 
+        return system, out['blocks']
