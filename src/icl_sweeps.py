@@ -1062,6 +1062,70 @@ def fixed_answers(record):
     return out.copy()
 
 
+def category_answers(record):
+    """
+    For a run whose groups name kinds (e.g. group={'action', 'node'}), what each sample's final
+    query is answered with by a model that follows the tokens' categories rather than the
+    structure: the query's node and action symbols are matched, by the groups they share
+    (categories), to symbols in the earlier blocks; the earlier trials with that node and
+    action give the answer's groups; and the final block's symbols in those groups are the
+    answer. Without a scramble the groups follow the roles, so this is the right answer; with
+    scramble='remap' the final block's groups point to other roles, so it usually isn't.
+
+    Returns, per sample, (the right answer's symbol, frozenset of the category answers' symbols):
+    empty when no earlier trial has the query's categories. Needs one-step trials (node, action,
+    node), as ExhaustiveRelationTask's, and the groups the run recorded (metrics['geometry']).
+    """
+    m = record['metrics']
+    if 'geometry' not in m:
+        raise ValueError("category answers need a grouped run (metrics['geometry'])")
+    data = data_of(m)
+    out = []
+    for i, blocks in enumerate(data['blocks']):
+        nblk = len(blocks)
+        code = np.asarray(data['code'][i])
+        block_of = {int(x): b for b in range(nblk) for x in code[b, 1:]}
+        groups = [set(map(int, g)) for g in m['geometry'][i]['groups']]
+        roles = [g for g in groups if len({block_of.get(x) for x in g}) > 1]   # span blocks
+        cats = lambda x: {j for j, g in enumerate(roles) if x in g}
+        final = [int(x) for x in blocks[-1][-1][:-1]]
+        if len(final) != 3 or any(len(t) != 4 for blk in blocks for t in blk):
+            raise ValueError("category answers need one-step trials (node, action, node)")
+        qx, qa, right = final
+        found = set()
+        for blk in blocks[:-1]:
+            for t in blk:
+                x, a, y = (int(v) for v in t[:3])
+                if cats(x) & cats(qx) and cats(a) & cats(qa):
+                    for j in cats(y):
+                        found |= {z for z in roles[j] if block_of.get(z) == nblk - 1}
+        out.append((right, frozenset(found)))
+    return out
+
+
+def answer_follows(record):
+    """
+    Which answer each sample's model prefers, the structure's or the categories' (see
+    category_answers): a dict of arrays over samples,
+      right_lp     log-prob of the right answer (metrics['ans'], over the whole vocabulary)
+      category_lp  log-prob of the category answer(s), summed; nan when there are none
+      choice       'structure' if the task symbol with the highest log-prob is the right
+                   answer, 'category' if it is a category answer (and not the right one),
+                   'other' otherwise, 'same' when the category answer is the right one
+                   (nothing to tell apart: no conflict in that sample)
+    """
+    ans = record['metrics']['ans']
+    rows = {'right_lp': [], 'category_lp': [], 'choice': []}
+    for i, (right, cats) in enumerate(category_answers(record)):
+        lp = np.asarray(ans[i], float)
+        top = int(np.nanargmax(lp))
+        rows['right_lp'].append(lp[right])
+        rows['category_lp'].append(spc.logsumexp(lp[sorted(cats)]) if cats else np.nan)
+        rows['choice'].append('same' if cats == {right} else 'structure' if top == right
+                              else 'category' if top in cats else 'other')
+    return {k: np.array(v) for k, v in rows.items()}
+
+
 def block_mask(record, keep):
     """
     Which blocks of which samples of `record` to use, as a (samps, n_blocks) bool

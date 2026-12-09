@@ -95,8 +95,11 @@ class ICLModel(sxp.Model):
                      {'hypernyms'}, {'frames', 'hypernyms'}, {'kmeans100'}, {'semibmf300'}
                      (see geometry.py)
     scramble         a control, with a group: None, 'roles' (role groups pair mismatched
-                     roles across blocks) or 'all' (tokens selected as for the group, then
-                     shuffled across the shown symbols); see geometry.py
+                     roles across blocks), 'remap' (the final block's categories point to
+                     other roles than the earlier blocks', so that completing by categories
+                     gives a wrong answer), 'remap_path' (the same, keeping the query's path
+                     consistent, so that it gives the right one) or 'all' (tokens selected as
+                     for the group, then shuffled across the shown symbols); see geometry.py
     embedding        what similarity is measured in ('input', 'canonical', or an .npz): the
                      tokens are selected by it, with a group, and every run records each
                      sample's similarities in it (metrics['similarity'], see geometry.py)
@@ -236,6 +239,12 @@ class ICLModel(sxp.Model):
         code = ep.code
         if self.scramble == 'roles':
             code = geometry.scramble_roles(code, ep.kinds, rng)
+        elif self.scramble in ('remap', 'remap_path'):
+            edges = [t for t, _ in ep.grammar.transitions()]
+            tau = geometry.final_remap(ep.kinds, ep.blocks[-1][-1], edges, rng,
+                                       keep_path=self.scramble == 'remap_path')
+            code = np.array(code, copy=True)
+            code[-1] = code[-1][np.argsort(tau)]       # final token x joins tau[x]'s groups
         groups = geometry.symbol_groups(code, ep.kinds, self.group)
         seen = np.unique(ep.X)                    # leave out symbols the trials never show
         groups = [g[np.isin(g, seen)] for g in groups]

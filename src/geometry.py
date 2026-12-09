@@ -43,6 +43,19 @@ ICLModel takes three arguments for this:
                 'all'         the tokens are selected exactly as for `group`, then shuffled
                               across all the symbols the trials show: the same vocabulary, with
                               the same bias towards tokens that cluster, and no structure.
+                'remap'       the earlier blocks' role groups mark corresponding roles, as
+                              without a scramble, and the final block's point to other roles
+                              (see final_remap): chosen so that a model completing the query by
+                              its categories rather than its structure answers wrongly, always
+                              with some word of the final block (see
+                              icl_sweeps.category_answers). Needs one-step trials (node,
+                              action, node) and a group naming a kind.
+                'remap_path'  the same, but chosen so that the query's path stays consistent: a
+                              model completing by categories still answers right, while the
+                              answer's category is another role's and categories conflict
+                              with the structure elsewhere in the final block. A control for
+                              'remap', and a source of pairs for patching category variables
+                              without a wrong answer.
               The groups recorded are the symbols that hold each group's tokens in the end.
   embedding   the similarity tokens are selected by, and the geometry is recorded in:
                 'input'       the model's input embeddings
@@ -71,6 +84,8 @@ What is saved, for every run (grouped or not), in ICLModel's metrics:
 """
 import os
 from dataclasses import dataclass, fields
+
+import itertools
 
 import numpy as np
 
@@ -172,7 +187,7 @@ def symbol_groups(code, kinds, group):
     return out
 
 
-SCRAMBLES = ('roles', 'all')
+SCRAMBLES = ('roles', 'all', 'remap', 'remap_path')
 
 
 def check_scramble(scramble, group):
@@ -183,6 +198,9 @@ def check_scramble(scramble, group):
         raise ValueError(f"scramble={scramble!r}: None or one of {SCRAMBLES}")
     if group is None:
         raise ValueError(f"scramble={scramble!r} scrambles a group's structure: give a group too")
+    if scramble in ('remap', 'remap_path') and not set(group) - {'block'}:
+        raise ValueError(f"scramble={scramble!r} remaps role groups: the group must name a kind, "
+                         "e.g. {'action', 'node'}")
 
 
 def scramble_roles(code, kinds, rng):
@@ -194,6 +212,76 @@ def scramble_roles(code, kinds, rng):
         for b in range(code.shape[0]):
             code[b, rows] = code[b, rng.permutation(rows)]
     return code
+
+
+def final_remap(kinds, final_trial, edges, rng, keep_path=False):
+    """
+    tau, a permutation of the grammar tokens within each kind (tau[0] = 0): in the final block,
+    token x is to carry the category of the earlier blocks' token tau[x]. A model completing
+    the final query u -a-> ? by categories reads them as tau[u], tau[a], follows the earlier
+    edge tau[u] -tau[a]-> y, and answers with the final token carrying y's category, tau^-1[y].
+    So it answers right exactly when tau maps the query's edge u -a-> v onto an edge of the
+    graph; tau always moves the answer (tau[v] != v), and is drawn deliberately:
+      keep_path=False  tau[v] at random among the other nodes, then (tau[u], tau[a]) at random
+                       among the node-action pairs with an edge that doesn't lead to tau[v]:
+                       the category answer is always some other word of the final block
+      keep_path=True   (tau[u], tau[v], tau[a]) at random among the other edges u' -a'-> v'
+                       with v' != v: the category answer is right; tau is never a symmetry of
+                       the graph, so categories and structure conflict elsewhere. Impossible
+                       for a graph where every such tau is a symmetry (raises ValueError)
+    The other tokens of each kind are permuted at random. final_trial: the final trial's grammar
+    tokens (u, a, v); edges: the graph's transitions as grammar tokens (u, a, v).
+    """
+    u, a, v = (int(x) for x in final_trial[:3])
+    delta = {(int(x), int(b)): int(y) for x, b, y in edges}
+    kinds = list(kinds)
+    of = lambda kind: [r for r in range(1, len(kinds)) if kinds[r] == kind]
+    nodes, acts = of(kinds[u]), of(kinds[a])
+    if kinds[u] != kinds[v] or kinds[a] == kinds[u]:
+        raise ValueError("final_remap needs one-step trials: node, action, node")
+
+    def fill(fixed, rest_rng):
+        tau = np.arange(len(kinds))
+        tau[list(fixed)] = list(fixed.values())
+        for pool in (nodes, acts):
+            free = [r for r in pool if r not in fixed]
+            left = [r for r in pool if r not in fixed.values()]
+            tau[free] = np.array(left)[rest_rng.permutation(len(left))] if free else []
+        return tau
+
+    symmetric = lambda tau: {(tau[x], tau[b], tau[y]) for (x, b), y in delta.items()} == \
+        {(x, b, y) for (x, b), y in delta.items()}
+    if keep_path:
+        choices = [(x, b, y) for (x, b), y in sorted(delta.items()) if y != v]
+        rng.shuffle(choices)
+        for x, b, y in choices:
+            fixed = {u: x, a: b, v: y}
+            free = [r for r in nodes if r not in fixed]
+            fills = list(itertools.permutations([r for r in nodes if r not in fixed.values()]))
+            afree = [r for r in acts if r != a]
+            afills = list(itertools.permutations([r for r in acts if r != b]))
+            options = []
+            for nf in fills:
+                for af in afills:
+                    f = {**fixed, **dict(zip(free, nf)), **dict(zip(afree, af))}
+                    tau = np.arange(len(kinds)); tau[list(f)] = list(f.values())
+                    if not symmetric(tau):
+                        options.append(tau)
+            if options:
+                return options[rng.integers(len(options))]
+        raise ValueError("no remap keeps the query's path and conflicts anywhere else: every one is a "
+                         "symmetry of this graph (e.g. ExhaustiveRelationTask's most symmetric "
+                         "graphs), so leave the graph out of scramble='remap_path' runs")
+    ys = [y for y in nodes if y != v]
+    rng.shuffle(ys)
+    for y in ys:
+        pairs = [(x, b) for (x, b), t in sorted(delta.items()) if x != y and t != y]
+        if pairs:
+            x, b = pairs[rng.integers(len(pairs))]
+            fixed = {v: y, u: x, a: b}
+            if len(set(fixed.values())) == len(fixed):
+                return fill(fixed, rng)
+    raise ValueError("no remap breaks the query's path")
 
 
 def scramble_all(task_toks, info, seen, rng):
