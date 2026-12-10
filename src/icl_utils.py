@@ -1023,6 +1023,70 @@ def ngram(data, i, order=1, alpha=1.0):
             ctx = (ctx + (X[t],))[1:]
     return P
 
+def token_categories(data, i):
+    """
+    Each symbol's category in sample i, from the groups the run recorded (ICLModel's
+    metrics['geometry'], which trace passes to references as data['geometry']): (ids, names).
+    ids[s] is the same for symbols whose tokens share their categories (they're in the same
+    groups), so with group={'action', 'node'} each grammar token's symbols share one across
+    blocks; a symbol in no group, and the delimiter, has an id of its own. names[id] is the
+    category's name (several joined by '+'), or None for those. The groups are as the words
+    were drawn, after any scramble, so they're the categories the model actually saw.
+    """
+    info = data.get('geometry')
+    if info is None:
+        raise ValueError("categories need a grouped run, and data['geometry'] (trace adds it from "
+                         "metrics['geometry'])")
+    groups = [set(map(int, g)) for g in info[i]['groups']]
+    cats = info[i].get('categories') or [None] * len(groups)
+    ids, keys, names = np.zeros(data['V'], int), {}, {}
+    for s in range(data['V']):
+        member = frozenset(j for j, g in enumerate(groups) if s in g)
+        key = member if member else ('own', s)
+        if key not in keys:
+            keys[key] = len(keys)
+            labels = sorted(str(cats[j]) for j in member if cats[j] is not None)
+            names[keys[key]] = '+'.join(labels) if labels else None
+        ids[s] = keys[key]
+    return ids, names
+
+
+def category_ngram(data, i, order=1, alpha=1.0):
+    """
+    The transitions seen so far between categories rather than tokens: each token predicted
+    from what followed the same `order` previous tokens' categories earlier in the sample
+    (across blocks, so the counts carry over from block to block), spread over the tokens of
+    its block with those categories, plus `alpha` pseudocounts on each token of the block's
+    alphabet. A model that completes by the tokens' categories, not their roles: with
+    order=2, at a relational query u -a-> ? it answers with the block's token in the category
+    that followed u's and a's categories before (icl_sweeps.category_answers, as a
+    distribution at every token). Needs a grouped run (see token_categories). As in ngram,
+    the context is padded with the delimiter at each block's start, and alpha=0 predicts
+    uniformly over the block when nothing seen applies.
+    """
+    X, B, V, code = data['X'][i], data['B'][i], data['V'], block_code(data, i)
+    cat, _ = token_categories(data, i)
+    P = np.zeros((len(X), V))
+    counts = {}
+    for b in np.unique(B):
+        members = np.asarray(code[b])
+        prior = np.zeros(V)
+        prior[members] = 1.0
+        ctx = (cat[0],) * order
+        for t in np.where(B == b)[0]:
+            w = np.zeros(V)
+            for c, k in counts.get(ctx, {}).items():
+                syms = members[cat[members] == c]
+                if len(syms):
+                    w[syms] += k / len(syms)
+            row = w + alpha * prior
+            P[t] = row / row.sum() if row.sum() > 0 else prior / prior.sum()
+            seen = counts.setdefault(ctx, {})
+            seen[cat[X[t]]] = seen.get(cat[X[t]], 0) + 1
+            ctx = (ctx + (cat[X[t]],))[1:]
+    return P
+
+
 # Kernel-model references, for automaton walks (node, action, node, ...). Each node that
 # follows an action in a block is predicted from the block's earlier transitions
 # u -a-> v, as a regression from the indicators [eye(N)[u], eye(M)[a]] to eye(N)[v]; any

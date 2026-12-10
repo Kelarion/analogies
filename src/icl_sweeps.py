@@ -43,7 +43,8 @@ import itertools
 
 import networkx as nx
 
-from icl_utils import xent, kl_rows, plot_icl, split_block, ylabel, spread, draw_traces, block_code
+from icl_utils import xent, kl_rows, plot_icl, split_block, ylabel, spread, draw_traces, block_code, \
+    token_categories
 from episodes import data_of
 
 
@@ -332,6 +333,8 @@ def heldout(record, refs=(), perplexity=False, kl=False, renorm=True, keep=None)
     """
     m = record['metrics']
     data, refs = data_of(m), dict(refs)
+    if 'geometry' in m:                                 # the categories, for references
+        data = dict(data, geometry=m['geometry'])
     out = {k: [] for k in ['model', *refs]}
     for i, lpc in enumerate(m['logp_ctx']):
         Y, B, nblk = data['Y'][i], data['B'][i], len(data['blocks'][i])
@@ -598,6 +601,9 @@ def trace(record, refs=(), keep=None):
         word                   the token, as the model saw it (that sample's word list)
         name                   its grammar name: 'delim', and for automata kind_label,
                                e.g. 'node_2', 'action_0' (else 'tok_<r>')
+        category               grouped runs only: the category of the token's word, as
+                               drawn (after any scramble; see icl_utils.token_categories),
+                               None for a word in no group
         hidden                 whether it's among the tokens plot_icl shows (the last
                                k_hide of the trial, or those after the first k_show)
         final                  whether it's in the block's final trial, whose hidden part
@@ -646,7 +652,9 @@ def trace(record, refs=(), keep=None):
                                logp_nothink and their tops; the final block's _think are
                                ll_assistant's)
         ref_<name>             each reference predictor's log-probabilities, as a vector
-                               the same way
+                               the same way. In grouped runs references also get the
+                               categories (data['geometry']), e.g. icl_utils.category_ngram:
+                               refs={'cat': partial(category_ngram, order=2, alpha=0)}
         kept                   (given keep) whether block_mask keeps the token's block
                                of this sample, e.g. tr[tr.kept] with keep='fixed'
 
@@ -666,6 +674,8 @@ def trace(record, refs=(), keep=None):
     """
     m, a = record['metrics'], record['model_args']
     data, refs = data_of(m), dict(refs)
+    if 'geometry' in m:                                 # the categories, for references
+        data = dict(data, geometry=m['geometry'])
     k_show, k_hide = a.get('k_show'), a.get('k_hide')
     # the runs whose scores are stored, as (column suffix, log-probs, top ids, top log-probs)
     runs = [('', 'logp_ctx', 'top_ids', 'top_lp'), ('_iso', 'logp_iso', 'top_ids_iso', 'top_lp_iso'),
@@ -681,6 +691,7 @@ def trace(record, refs=(), keep=None):
         X, Y, B, blocks = data['X'][i], data['Y'][i], data['B'][i], data['blocks'][i]
         words = [w.replace('\u0120', ' ') for w in m['task_tokens'][i]] if 'task_tokens' in m else None
         P = {k: pred(data, i) for k, pred in refs.items()}
+        cats = token_categories(data, i) if 'geometry' in data else None
         code, names = block_code(data, i), _grammar_names(data, i)
         alphabets.append(tuple(names))
         for b, trials in enumerate(blocks):
@@ -714,6 +725,8 @@ def trace(record, refs=(), keep=None):
                    'target': [gram.get(int(y), -1) for y in Yb.argmax(-1)],
                    'y': list(Yb[:, sym]),
                    'n_valid': (Yb > 0).sum(-1)}
+            if cats is not None:
+                row['category'] = [cats[1][cats[0][int(x)]] for x in X[ts]]
             for side, suffix in [('user', ''), ('assistant', '_assistant')]:
                 span = {}
                 for run, lps, tids, tlps in runs:
@@ -744,6 +757,8 @@ def trace(record, refs=(), keep=None):
                 row['kept'] = bool(M[i, b])
             rows.append(pd.DataFrame(row))
     tr = pd.concat(rows, ignore_index=True)
+    if 'category' in tr:                                # None for no category, not NaN
+        tr['category'] = tr['category'].astype(object).where(tr['category'].notna(), None)
     tr.attrs['alphabet'] = list(alphabets[0]) if len(set(alphabets)) == 1 else {
         i: list(al) for i, al in enumerate(alphabets)}      # per sample, if they differ
     return tr
