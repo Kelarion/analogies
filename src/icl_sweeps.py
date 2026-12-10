@@ -1079,6 +1079,9 @@ def category_answers(record):
     m = record['metrics']
     if 'geometry' not in m:
         raise ValueError("category answers need a grouped run (metrics['geometry'])")
+    if record.get('task_args', {}).get('control'):
+        raise ValueError("category answers follow the trials' structure, which a control run "
+                         "shuffles: compare with the matching run without control instead")
     data = data_of(m)
     out = []
     for i, blocks in enumerate(data['blocks']):

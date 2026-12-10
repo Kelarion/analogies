@@ -241,7 +241,7 @@ class ICLModel(sxp.Model):
             code = geometry.scramble_roles(code, ep.kinds, rng)
         elif self.scramble in ('remap', 'remap_path'):
             edges = [t for t, _ in ep.grammar.transitions()]
-            tau = geometry.final_remap(ep.kinds, ep.blocks[-1][-1], edges, rng,
+            tau = geometry.final_remap(ep.kinds, self._final_edge(ep), edges, rng,
                                        keep_path=self.scramble == 'remap_path')
             code = np.array(code, copy=True)
             code[-1] = code[-1][np.argsort(tau)]       # final token x joins tau[x]'s groups
@@ -252,6 +252,22 @@ class ICLModel(sxp.Model):
         if self.scramble == 'all':
             task_toks, info = geometry.scramble_all(task_toks, info, seen, rng)
         return ep.with_words(task_toks), info
+
+    @staticmethod
+    def _final_edge(ep):
+        """The final query's edge, as grammar tokens (u, a, v): from the final block's hold-out
+        when the task recorded one with its action (ExhaustiveRelationTask, AutomatonTask with
+        holdout), else the final trial. So a control run, whose trials are shuffled, is remapped
+        exactly as the run it shuffles (same seed: same hold-out, code and draws)."""
+        ctx = ep.contexts[-1] if ep.contexts else None
+        h = None if ctx is None else ctx.get('holdout')
+        if h is not None and getattr(h, 'action', None) is not None:
+            g = ep.grammar
+            return [g.token_of_node[h.u], g.token_of_action[h.action], g.token_of_node[h.v]]
+        if ep.control:
+            raise ValueError("this control run's trials are shuffled, and its task recorded no "
+                             "held-out edge with an action to remap around")
+        return ep.blocks[-1][-1]
 
     def _prompt(self, lm, ep):
         """The task's prompt rendered for one episode: (system message or None, text before
