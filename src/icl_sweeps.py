@@ -78,9 +78,12 @@ def _key(v):
 
 
 def _show(v):
-    """A value as printed in labels and listings: sets in sorted order, as {a, b}."""
+    """A value as printed in labels and listings: sets in sorted order, as {a, b}, and a
+    long tuple of one value repeated as (None x 16)."""
     if isinstance(v, frozenset):
         return '{' + ', '.join(_show(x) for x in sorted(v, key=_key)) + '}'
+    if isinstance(v, tuple) and len(v) > 3 and len(set(map(repr, v))) == 1:
+        return f'({_show(v[0])} \u00d7 {len(v)})'
     return str(v)
 
 
@@ -394,9 +397,12 @@ def _facets(records, prm, draw, rows, cols, hue, where, cmap, size, sharey, xlab
             if lab not in seen:
                 seen.add(lab)
                 legend.append(h)
-    if legend and shown:
-        shown[0].legend(handles=legend, fontsize='small')
-    fig.tight_layout()
+    if legend and shown:            # beside the grid, so its width doesn't squeeze the panels
+        leg = fig.legend(handles=legend, fontsize='small', loc='upper right')
+        w = leg.get_window_extent(fig.canvas.get_renderer()).width / fig.bbox.width
+        fig.tight_layout(rect=(0, 0, 1 - min(w + 0.01, 0.5), 1))
+    else:
+        fig.tight_layout()
     return axs
 
 

@@ -14,26 +14,28 @@ import icl_utils
 import plotting as tpl
 import automata as auto
 import networkx as nx
+import util
 # import geometry as geo
 
 SAVE_DIR = su.SAVE_DIR          # $SCRATCH/icl_results, or $ICL_RESULTS if set
 
 # %% Load: leave keys out to match any value
 
-# k = su.Set([8])
-# k = su.Set([3,4,5,6,7])
-k = [4]
-
 task_args = {'task': icl_tasks.ExhaustiveRelationTask,
              'k': 4,
-             'd': 1,
-             'edges': 4,
-        #      'index': 1,
-        #      'index': [1,2,4],
+             'd': 2,
+             'edges': 2,
+             'index': [5,6,7,12],
+        #      'index': list(range(10)),
         #      'd': 2,
         #      'degree': 0.9,
         #       'connected': None,
         #       'samps': 100,
+                # 'control': [True, False],
+                'control': False,
+                # 'scramble': 'remap',
+                # 'group': {'action', 'node'},
+                'share_toks': False,
         }
 
 mod_args = {'model': ICLModel,
@@ -51,68 +53,21 @@ isw.varying(prm);         # what differs between the runs, and over what values
 # %% Which runs: fix everything except the grid (and line) dimensions
 
 these = {}
-# these |= {'model_name': 'Qwen/Qwen3.5-35B-A3B-Base'}
-# these |= {'model_name': ['google/gemma-4-31B-it','Qwen/Qwen3.8-27B']}
-these |= {'mode': 'raw'} 
-# these |= {'mode': 'dialogue'} 
-# these |= {'commutes': 0}
-# these |= {'describe_task': True}
 these |= {'explicitness': 0}
-# these |= {'describe_task': [True, False]}      # describe_format and answer_only go with it
-these |= {'hint': 0}
-# these |= {'share_toks': [False, {'action'}, {'node'}, True]}
-these |= {'share_toks': False}
-# these |= {'k': 6}
-# these |= {'tokens': [icl_utils.Vocabulary('nouns'), icl_utils.Vocabulary('chars')]}
-# these |= {'tokens': icl_utils.Vocabulary('nouns')}
-# these |= {'num_trials': (None, None)}                 # a list-valued field as a tuple
-# these |= {'num_trials': [[72,72]]}       # a list: any of these
-# these |= {'k': lambda k: k >= 8} 
-# these |= {'delim': ','}
-these |= {'index': 0}
-these |= {'d':1}
-these |= {'think': False}
-these |= {'delim': ','}
-these |= {'categories': {'kmeans100'}}
-these |= {'effort':'low'}
-# these |= {'group': None}
-# these |= {'tokens': icl_utils.Vocabulary('words', content=True)}
-# these |= {'show': [None, {'node'}]}
+these |= {'model_name': 'Qwen/Qwen3.5-35B-A3B-Base'}
+# these |= {'share_toks': False}
+these |= {'group': {'action','node'}}
+# these |= {'index': 0}
 
-# rows = 'k'
-# rows = 'explicitness'
-# rows = 'share_toks'
-# rows = 'tokens'
-# rows = 'describe_task'
-rows = 'show'
-# rows = 'hint'
-# rows = 'index'
-# rows = None
+# these |= {'scramble'}
+
+rows = 'index'
 # rows = 'show'
 
-# cols = 'explicitness'
-# cols = 'hint'
-# cols = 'commutes'
-# cols = 'share_toks'
-# cols = 'num_trials'
-# cols = 'tokens'
-# cols = 'index'
-# cols = None
-# cols = 'describe_task'
-# cols = 'target'
-cols = 'group'
+# cols = 'group'
+cols = 'scramble'
 
-# lines = 'show'
-# lines = 'categories'
-lines = 'model_name'
-# lines = 'd'
-# lines = 'num_trials'
-# lines = 'commutes'
-# lines = 'num_trials'
-# lines = 'explicitness'
-# lines = 'describe_task'
-# lines = 'tokens'
-# lines = None
+lines = 'num_trials'
 
 kl = True                # -KL(Y || model) instead of -cross-entropy (0 = the true distribution)
 # kl = False
@@ -128,15 +83,49 @@ refs = {
         # 'kernel': partial(icl_utils.cue_ref, weights=(1,1,1))
         }
 
+def plot_perf(ax, tr, color):
+
+    heldout = tr['final']*tr['hidden']
+    answer = tr[heldout].groupby(['block'])
+    correct = np.array(answer['top_any'].apply(list).tolist()) == np.array(answer['word'].apply(list).tolist())
+
+    ax.plot(correct.mean(-1), c=color)
+
+def plot_probs(ax, tr, color):
+
+    heldout = tr['final']*tr['hidden']
+    ll = np.array(tr[heldout].groupby('block')['ll'].apply(list).tolist())
+    why  = np.array(tr[heldout].groupby('block')['y'].apply(list).tolist())
+
+    pr = np.exp((ll*why).sum(-1))
+
+    ax.plot(np.median(pr, axis=-1), c=color)
+    ax.plot(pr, c=color, alpha=0.1)
+
+def plot_all(ax, tr, color):
+
+    blocks = np.unique(tr['block'])
+    for b in blocks:
+        heldout = tr['hidden']*(tr['block']==b)
+        answer = tr[heldout].groupby(['trial'])
+        correct = np.array(answer['top_any'].apply(list).tolist()) == np.array(answer['word'].apply(list).tolist())
+        ax.plot(correct.mean(-1), c=color, alpha=0.5 + b/(2*len(blocks)))
+    
+def perf_with_cat(ax, tr, color):
+    
+
 # def heldout_ll(trace):
 
 #     perf = trace['top_any'] == trace['word']
-    
 
-isw.plot_heldout(records, prm, hue=lines, rows=rows, cols=cols, 
-                 where=these, refs=refs, kl=kl,
-                 err='iqr', traces=0.1, renorm=False)
-plt.ylim([-5,0.1])
+isw.plot_grid(records, prm, plot_perf,
+              rows=rows, cols=cols, hue=lines,
+              where=these, refs=refs)
+
+# isw.plot_heldout(records, prm, hue=lines, rows=rows, cols=cols, 
+#                  where=these, refs=refs, kl=kl,
+#                  err='iqr', traces=0.1, renorm=False)
+plt.ylim([0,1])
 plt.show()
 
 # %% The trial-by-trial curves (plot_icl), one run per panel
@@ -166,11 +155,15 @@ deez = {
         # 'tokens': icl_utils.Vocabulary('nouns'),
         # 'target': 0,
         # 'geometry': geo.Geometry({'action','node'}, within=2, between=0.5, beta=2),
-        'show': [{'node'}],
+        # 'show': [{'node'}],
         # 'show': None,
         'group': {'action','node'},
         # 'group': {'block'},
         # 'group': None,
+        # 'control': False,
+        'index': 12,
+        'scramble': 'remap_path',
+        # 'control': False,
         }
 
 refs = {
@@ -183,6 +176,12 @@ refs = {
 idx = isw.select(prm, these | deez)
 
 foo = isw.trace(records[idx[0]])
+
+#%%
+
+G = auto.as_graph(records[idx[0]]['metrics']['data']['automaton'][0])
+tpl.draw_multigraph(G, 'action')
+
 
 #%%
 # isw.plot_heldout_targets(records, prm, separate=True,
@@ -202,7 +201,24 @@ plt.show()
 #%%
 
 heldout = foo['final']*foo['hidden']
-plt.scatter(foo['block'][heldout], foo['ll'][heldout])
+
+answer = foo[heldout].groupby(['block'])
+
+correct = np.array(answer['top_any'].apply(list).tolist()) == np.array(answer['word'].apply(list).tolist())
+
+# ba = np.array(foo[heldout].groupby(['block'])['kl_iso'].apply(list).tolist())
+
+#%%
+
+ba = util.group_mean((foo['top_any']==foo['word'])[heldout], foo['block'][heldout])
+
+#%%
+
+edge = np.array([foo['name'][np.roll(heldout,-1)].to_numpy(), 
+                 foo['name'][np.roll(heldout,0)].to_numpy(),
+                 foo['block'].to_numpy(),
+                 ], dtype=str).T
+
 
 #%%
 
