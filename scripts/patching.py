@@ -14,7 +14,7 @@ import plotting as tpl
 import automata as auto
 import networkx as nx
 import util
-# import graph_pairs
+import graph_pairs
 # import geometry as geo
 
 from icl_probe import Recorder, Patch, at, decoder_layers, interchange
@@ -34,7 +34,7 @@ model = ICLModel(model_name='Qwen/Qwen3.5-35B-A3B-Base',
 lm = get_lm(model.model_name)
 
 #%%
-task = icl_tasks.ExhaustiveRelationTask(k=4, d=2, edges=2, index=12,
+task = icl_tasks.ExhaustiveRelationTask(k=4, d=2, edges=2, index=7,
                                         all_edges=True,   # a graph per sample:
                                         num_trials=16 * [None], 
                                         # share_toks={'action'},
@@ -48,8 +48,9 @@ n_layers = len(decoder_layers(lm.hf_model))
 
 anchor = at(('user', -1), -2) 
 
+pair = graph_pairs.rerolls(episodes[0])[2]
 # pair = list(graph_pairs.counterfactuals(episodes[0], 'swap', reorder=True, separate=('structural',)))[0]
-pair = list(graph_pairs.counterfactuals(episodes[0], 'reorder', separate=('positional',)))[0]
+# pair = list(graph_pairs.counterfactuals(episodes[0], 'reorder', separate=('positional',)))[0]
 source = pair.source
 base = pair.base
 
@@ -60,9 +61,30 @@ lb = model.render(lm, base)
 
 rec = Recorder(['resid_post'], layers=None, where=anchor)
 
-_, ans_source, _ = model.score(lm, source, ls, probe=rec)
+lp_src, ans_source, top_src = model.score(lm, source, ls, probe=rec)
 src = rec.last
-_, ans_base, _ = model.score(lm, base, lb)
+lp_base, ans_base, top_base = model.score(lm, base, lb)
+
+#%%
+
+def plot_probs(ax, tr, color):
+
+    heldout = tr['final']*tr['hidden']
+    ll = np.array(tr[heldout].groupby('block')['ll'].apply(list).tolist())
+    why  = np.array(tr[heldout].groupby('block')['y'].apply(list).tolist())
+
+    pr = np.exp((ll*why).sum(-1))
+
+    ax.plot(np.median(pr, axis=-1), c=color)
+    ax.plot(pr, c=color, alpha=0.1)
+
+tr_base = isw.trace(isw.record_of(base, lp_base, model, lm.tokenizer, top_base))
+tr_src = isw.trace(isw.record_of(source, lp_src, model, lm.tokenizer, top_src))
+
+ax=plt.axes()
+plot_probs(ax, tr_src, 'r')
+plot_probs(ax, tr_base, 'b')
+
 
 #%%
 anchor = at( slice(None), slice(None))

@@ -58,6 +58,7 @@ these |= {'model_name': 'Qwen/Qwen3.5-35B-A3B-Base'}
 # these |= {'share_toks': False}
 these |= {'group': {'action','node'}}
 # these |= {'index': 0}
+these |= {'num_trials': [16*[None]]}
 
 # these |= {'scramble'}
 
@@ -67,7 +68,8 @@ rows = 'index'
 # cols = 'group'
 cols = 'scramble'
 
-lines = 'num_trials'
+# lines = 'num_trials'
+lines = None
 
 kl = True                # -KL(Y || model) instead of -cross-entropy (0 = the true distribution)
 # kl = False
@@ -110,7 +112,20 @@ def plot_all(ax, tr, color):
         answer = tr[heldout].groupby(['trial'])
         correct = np.array(answer['top_any'].apply(list).tolist()) == np.array(answer['word'].apply(list).tolist())
         ax.plot(correct.mean(-1), c=color, alpha=0.5 + b/(2*len(blocks)))
+
+def plot_trial_probs(ax, tr, color):
+
+    blocks = np.unique(tr['block'])
+    b = np.max(blocks)
+    heldout = tr['hidden']*(tr['block']==b)
+    ll = np.array(tr[heldout].groupby('trial')['ll'].apply(list).tolist())
+    why  = np.array(tr[heldout].groupby('trial')['y'].apply(list).tolist())
     
+    pr = np.exp((ll*why).sum(-1))
+
+    ax.plot(np.mean(pr, axis=-1), c=color)
+    ax.plot(pr, c=color, alpha=0.1)
+
 def plot_perf_category(ax, tr, color):
     last_block = tr.groupby('sample')['block'].transform('max')
     xs, ys = [], []
@@ -148,7 +163,8 @@ def plot_perf_category(ax, tr, color):
 
 #     perf = trace['top_any'] == trace['word']
 
-isw.plot_grid(records, prm, plot_perf_category,
+isw.plot_grid(records, prm, 
+              plot_trial_probs,
               rows=rows, cols=cols, hue=lines,
               where=these, refs=refs)
 
@@ -191,8 +207,8 @@ deez = {
         # 'group': {'block'},
         # 'group': None,
         # 'control': False,
-        'index': 12,
-        'scramble': 'remap_path',
+        'index': 7,
+        'scramble': None,
         # 'control': False,
         }
 

@@ -45,7 +45,7 @@ import networkx as nx
 
 from icl_utils import xent, kl_rows, plot_icl, split_block, ylabel, spread, draw_traces, block_code, \
     token_categories
-from episodes import data_of
+from episodes import data_of, save_form
 
 
 # -- choosing runs ---------------------------------------------------------------------
@@ -689,6 +689,8 @@ def trace(record, refs=(), keep=None):
     rows, alphabets = [], []
     for i, lpc in enumerate(m['logp_ctx']):
         X, Y, B, blocks = data['X'][i], data['Y'][i], data['B'][i], data['blocks'][i]
+        if Y is None:                   # an edited episode: what drew its tokens isn't known,
+            Y = np.eye(data['V'])[X]    # so each row's target is the token that's there
         words = [w.replace('\u0120', ' ') for w in m['task_tokens'][i]] if 'task_tokens' in m else None
         P = {k: pred(data, i) for k, pred in refs.items()}
         cats = token_categories(data, i) if 'geometry' in data else None
@@ -762,6 +764,61 @@ def trace(record, refs=(), keep=None):
     tr.attrs['alphabet'] = list(alphabets[0]) if len(set(alphabets)) == 1 else {
         i: list(al) for i, al in enumerate(alphabets)}      # per sample, if they differ
     return tr
+
+
+def record_of(episodes, logp_ctx, model=None, tokenizer=None, tops=None, ans=None):
+    """
+    A record, as load_experiments gives them, from episodes scored in an interactive
+    session, so that trace() and the rest of this module work on them without saving:
+
+        lm = get_lm(model.model_name); eps = task.sample()['episodes']
+        bound, _ = model.bind_all(lm, eps)
+        ep = bound[0].with_trial(1, -1, [3, 1, 5])          # any edits (see episodes.py)
+        layout = model.render(lm, ep)
+        lp, ans, top = model.score(lm, ep, layout)
+        tr = trace(record_of(ep, lp, model, lm.tokenizer, top))
+
+    episodes   bound Episodes (their words chosen, see ICLModel.bind), or one
+    logp_ctx   what model.score gave for each, or for the one: its first value
+    model      the ICLModel, or a dict of its arguments; needed for k_show and k_hide
+               (default: k_hide=1, as ICLModel's) and mode
+    tokenizer  lm.tokenizer: the words (trace's word, top_any, ...); without it, trace
+               shows symbols and leaves out the top tokens
+    tops       score's third value for each (or the one's), for trace's top_* columns
+    ans        score's second value for each, kept as fit keeps it
+    An edited episode has no known Y (with_trial and with_block make it unknown), so
+    trace scores each row against the token that's actually there.
+    """
+    single = isinstance(logp_ctx, dict)
+    if single:
+        episodes, logp_ctx = [episodes] if not isinstance(episodes, list) else episodes, [logp_ctx]
+        tops = None if tops is None else [tops]
+        ans = None if ans is None else [ans]
+    episodes = list(episodes)
+    if len(episodes) != len(logp_ctx):
+        raise ValueError(f"{len(episodes)} episodes and {len(logp_ctx)} logp_ctx")
+    metrics = {'logp_ctx': list(logp_ctx), **save_form(episodes)}
+    for rec, ep in zip(metrics['episodes'], episodes):
+        rec['task_toks'] = ep.task_toks
+    if ans is not None:
+        metrics['ans'] = list(ans)
+    if tokenizer is not None and all(ep.task_toks is not None for ep in episodes):
+        metrics['task_tokens'] = [tokenizer.convert_ids_to_tokens(ep.task_toks) for ep in episodes]
+    if tops is not None and tokenizer is not None:
+        metrics['top_ids'] = [t['ids'] for t in tops]
+        metrics['top_lp'] = [t['lp'] for t in tops]
+        seen = np.unique(np.concatenate([v.ravel() for t in tops for v in t['ids'].values()]))
+        metrics['top_vocab'] = {int(j): tokenizer.decode([int(j)]) for j in seen if j >= 0}
+    if model is None:
+        margs = {'k_show': None, 'k_hide': 1}
+    elif isinstance(model, dict):
+        margs = {'k_show': None, 'k_hide': 1, **model}
+    else:
+        margs = dict(model.args)
+    task = episodes[0].task
+    return {'task': type(task).__name__, 'task_args': dict(getattr(task, 'args', {})),
+            'model_args': margs, 'model': None if isinstance(model, (dict, type(None)))
+            else type(model).__name__, 'folder': '(interactive)', 'metrics': metrics}
 
 
 # -- tables across runs -----------------------------------------------------------------

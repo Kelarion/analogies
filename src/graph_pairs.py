@@ -481,21 +481,26 @@ class BlockEdit:
     order     source's context trial j shows what base's context trial order[j] does (h'
               becoming h, when the hold-out changed)
     binding   node x has, in source, the symbol node binding[x] has in base
+    relations relation a has, in source, the symbol relation relations[a] has in base (empty:
+              unchanged)
     """
     b: int
     kind: str
     holdout: tuple
     order: tuple
     binding: tuple
+    relations: tuple = ()
 
     def inverse(self):
         """The edit taking source back to base."""
         inv = lambda p: tuple(int(i) for i in np.argsort(p))
         h, h2 = self.holdout
-        return BlockEdit(self.b, self.kind, (h2, h), inv(self.order), inv(self.binding))
+        return BlockEdit(self.b, self.kind, (h2, h), inv(self.order), inv(self.binding),
+                         inv(self.relations) if self.relations else ())
 
 
-def edit_block(ep, b, holdout=None, order=None, binding=None, rng=None, kind='edit'):
+def edit_block(ep, b, holdout=None, order=None, binding=None, rng=None, kind='edit',
+               relations=None):
     """
     (source, BlockEdit): episode ep with block b edited; the other blocks untouched.
 
@@ -507,6 +512,8 @@ def edit_block(ep, b, holdout=None, order=None, binding=None, rng=None, kind='ed
               permutation p puts base's context trial p[j] at j.
     binding   {x: y} or a sequence over the nodes, a permutation: node x takes the symbol
               node y had. None keeps them.
+    relations the same for the relations (their action words): relation a takes the symbol
+              relation relations[a] had. None keeps them.
 
     The episode's probs stay known unless the hold-out changed (the trials then weren't
     drawn by the task).
@@ -560,7 +567,21 @@ def edit_block(ep, b, holdout=None, order=None, binding=None, rng=None, kind='ed
                 raise ValueError("the trials show no nodes: there are no node words to rebind")
             tok = g.token_of_node
             src = src.with_code(b, {tok[x]: tok[bind[x]] for x in range(k)})
-    return src, BlockEdit(b, kind, (h, h2), perm, bind)
+    rel = ()
+    if relations is not None:
+        d = len(g.token_of_action)
+        rel = tuple(relations[a] if isinstance(relations, dict) and a in relations
+                    else a if isinstance(relations, dict) else int(relations[a]) for a in range(d))
+        if sorted(rel) != list(range(d)):
+            raise ValueError(f"relations must permute the {d} relations")
+        if rel != tuple(range(d)):
+            if 'action' not in g.show:
+                raise ValueError("the trials show no actions: there are no relation words to rebind")
+            tok = g.token_of_action
+            src = src.with_code(b, {tok[a]: tok[rel[a]] for a in range(d)})
+        else:
+            rel = ()
+    return src, BlockEdit(b, kind, (h, h2), perm, bind, rel)
 
 
 # -- the kinds ----------------------------------------------------------------------------
@@ -670,6 +691,30 @@ def episode_identity(base, source):
     return frozenset({int(source.X[-2])})
 
 
+def episode_semantic(base, source):
+    """
+    The semantic (category) hypothesis: the symbols base's final query is answered with when the
+    answer's category is patched in from source, that category found by matching the final
+    query's categories (node, relation) against the earlier blocks' trials. A symbol's category
+    is the grammar token it stands for in base, the binding its words were chosen for (as with
+    group={'action', 'node'}), so this holds for pairs made from the episode the words were
+    bound on. Empty when no earlier trial matches, or when trials aren't single shown edges.
+    """
+    cat = {int(base.code[b, r]): r for b in range(base.n_blocks) for r in range(1, base.nt)}
+    q = source.blocks[-1][-1]
+    if len(q) != 4:
+        return frozenset()
+    cu, ca = cat.get(int(source.code[-1, q[0]])), cat.get(int(source.code[-1, q[1]]))
+    nexts = set()
+    for b in range(source.n_blocks - 1):
+        for t in source.blocks[b]:
+            if len(t) != 4:
+                return frozenset()
+            if cat.get(int(source.code[b, t[0]])) == cu and cat.get(int(source.code[b, t[1]])) == ca:
+                nexts.add(cat.get(int(source.code[b, t[2]])))
+    return frozenset(int(base.code[-1, c]) for c in nexts if c is not None)
+
+
 EPISODE_HYPOTHESES = {'structural': episode_structural, 'positional': episode_positional,
                       'identity': episode_identity}
 
@@ -708,6 +753,8 @@ class EpisodePair:
                 s.append(f'order {e.order}')
             if e.binding != tuple(range(len(e.binding))):
                 s.append(f'binding {e.binding}')
+            if e.relations:
+                s.append(f'relations {e.relations}')
             return f"block {e.b} {e.kind}: {', '.join(s) or 'unchanged'}"
         pred = ', '.join(f"{n} → {'/'.join(map(str, sorted(p)))}" for n, p in self.predictions.items())
         return '; '.join(one(e) for e in self.edits.values()) + \
@@ -771,3 +818,102 @@ def _which_blocks(ep, blocks):
     elif np.ndim(blocks) == 0:
         blocks = [blocks]
     return sorted({range(ep.n_blocks)[int(b)] for b in blocks})
+
+
+
+# -- same-query relabellings ------------------------------------------------------------------
+
+def reroll_maps(G, holdouts=None, relations=True, positional=True):
+    """
+    The same-query relabellings of graph G, by final hold-out: {h: [(h', p, q), ...]} for every
+    hold-out h, each (p, q) relabelling the nodes and relations (node x shows the word of node
+    p[x], relation a that of q[a]) so that h' = pi^-1(h) is another hold-out, with an answer
+    v' other than h's v. Relabel every block of an episode holding out h by pi, and hold out h'
+    in its final block: the final query and answer are the same words, the answer's role isn't.
+    This depends only on the graph and h; the episode's trial orders and earlier hold-outs
+    only decide how many words differ (see rerolls).
+
+    holdouts: the hold-outs to use, as (u, v, a) or Edges (default: G's well-defined ones,
+    well_defined_holdouts). relations: whether pi may permute
+    the relations. positional: keep only those where the source's final block can show the answer
+    word only where the base's does (as a node going out, and coming in), so that patching
+    positions predicts no change; the source has it on the edges at v' other than h',
+    the base on those at v other than h.
+    """
+    g = relation_graph(G)
+    hs = ([_unit(e) for e in holdouts] if holdouts is not None
+          else well_defined_holdouts(g, False, relations))
+    deg = lambda x, drop: (sum(e[0] == x for e in g.edges - {drop}), sum(e[1] == x for e in g.edges - {drop}))
+    out = {}
+    for h in hs:
+        out[h] = []
+        for h2 in hs:
+            if h2[1] == h[1]:
+                continue
+            if positional and any(a > b for a, b in zip(deg(h2[1], h2), deg(h[1], h))):
+                continue
+            for p, q in _relabellings(g.k, g.d, relations):
+                if (p[h2[0]], p[h2[1]], q[h2[2]]) == tuple(h):
+                    out[h].append((h2, p, q))
+    return out
+
+
+def rerolls(ep, n=None, separate=('structural',), hypotheses=None):
+    """
+    The same-query relabelling pairs for episode ep (see reroll_maps): every block's words
+    relabelled by the same pi, the final block holding out h' = pi^-1(h). The source's final
+    query and answer are the base's words; the source is a consistent episode (each category
+    goes with the same role in every block, just not the base's); its answer plays another
+    role. Patching a variable at the final position:
+        the answer's role (structural)      -> base's word for v'
+        the answer's category (semantic), its word (identity), positions -> no change
+    Which pairs exist depends only on the graph and the final block's hold-out h. The rest of the
+    episode decides the source's trial orders: each block's are chosen to put the answer word
+    where the base has it (so the positional hypothesis predicts no change), then to differ from
+    the base in as few words as possible (and an earlier block holds out pi^-1 of its own
+    hold-out when that's an edge, so its last trial lines up too).
+
+    Returns EpisodePairs (kind 'reroll' on every block), fewest differing words first; each has
+    .differing, the words differing in each block. hypotheses: default EPISODE_HYPOTHESES plus
+    semantic; separate: as in counterfactuals (None for every pair, valid or not). n: at most.
+    Needs blocks of single edges (a listing, or walks of length 1), as ExhaustiveRelationTask's.
+    """
+    from scipy.optimize import linear_sum_assignment
+    hyps = dict(EPISODE_HYPOTHESES, semantic=episode_semantic) if hypotheses is None else hypotheses
+    g, G = ep.grammar, episode_graph(ep)
+    edges = set(G.edges)
+    h = tuple(block_holdout(ep, -1))
+    listed = g.graph.graph.get('holdouts')
+    maps = reroll_maps(G, [_unit(e) for e in listed] if listed is not None else None,
+                       _relations_free(ep), positional=False)[h]
+    edge_of = lambda t: (g.vocab[int(t[0])], g.vocab[int(t[2])], g.vocab[int(t[1])])
+    sym = lambda b, e: (int(ep.code[b, g.token_of_node[e[0]]]), int(ep.code[b, g.token_of_node[e[1]]]),
+                        int(ep.code[b, g.token_of_action[e[2]]]))
+    A = int(ep.X[-2])                                           # the answer symbol
+    big = 1 + 3 * max(len(blk) for blk in ep.blocks)
+    out = []
+    for h2, p, q in maps:
+        img = lambda e: (p[e[0]], p[e[1]], q[e[2]])
+        pre = {img(e): e for e in edges}                        # pi^-1 of an edge, if one
+        specs = {}
+        for b in range(ep.n_blocks):
+            E = [edge_of(t) for t in ep.blocks[b]]
+            hb = tuple(block_holdout(ep, b) or E[-1])
+            hb2 = h2 if b == ep.n_blocks - 1 else pre.get(hb, hb)
+            ctx = [hb if e == hb2 else e for e in E[:-1]]       # as edit_block lays it out
+            S, T = [sym(b, o) for o in E[:-1]], [sym(b, img(c)) for c in ctx]
+            cost = np.array([[sum(x != y for x, y in zip(s, t)) +
+                              big * sum(y == A != x for x, y in zip(s, t)) for t in T] for s in S])
+            rows, cols = linear_sum_assignment(cost)
+            order = tuple(int(c) for _, c in sorted(zip(rows, cols)))
+            specs[b] = {'kind': 'reroll', 'holdout': None if hb2 == hb else hb2, 'order': order,
+                        'binding': tuple(p), 'relations': tuple(q)}
+        pair = _make_pair(ep, specs, 0, hyps)
+        if separate is not None and not pair.separates(*separate):
+            continue
+        pair.differing = [int(sum(int(x) != int(y) for x, y in
+                                  zip(np.concatenate(pair.base.symbols(b)), np.concatenate(pair.source.symbols(b)))))
+                          for b in range(ep.n_blocks)]
+        out.append(pair)
+    out.sort(key=lambda pr: sum(pr.differing))
+    return out if n is None else out[:n]
