@@ -34,9 +34,9 @@ model = ICLModel(model_name='Qwen/Qwen3.5-35B-A3B-Base',
 lm = get_lm(model.model_name)
 
 #%%
-task = icl_tasks.ExhaustiveRelationTask(k=4, d=2, edges=2, index=7, 
+task = icl_tasks.ExhaustiveRelationTask(k=4, d=2, edges=2, index=12,
                                         all_edges=True,   # a graph per sample:
-                                        num_trials=4 * [None], 
+                                        num_trials=16 * [None], 
                                         # share_toks={'action'},
                                         samps=1, 
                                         seed=0)  # no usable swap
